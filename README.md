@@ -30,7 +30,11 @@
 
 Для [выпуска 0.20.2](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.2) понадобятся работающая Entware, `curl`, `mktemp`, `sha256sum`, доступ к GitHub и 160 МиБ на накопителе помимо резервной копии. На [сайте проекта](https://jughodorf.github.io/beam-site/beam2pk.html#install) можно скопировать команду для одного или обоих ядер.
 
-[Команда с проверкой SHA-256 для версии 0.20.2](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.2). Для существующей панели см. [порядок обновления](docs/install.md#update).
+~~~sh
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/v0.20.2/install.sh; echo "baac452f73e3593c989ea61c53ee758543a4bedee62dd88ccda874eb71ed1cc3  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
+~~~
+
+Команда проверит SHA-256 установщика. Если панель уже установлена, `--quick` добавит недостающие ядра и сохранит её версию. Для перехода на 0.20.2 следуйте [инструкции по обновлению](docs/install.md#update).
 
 ### Ручная установка из локального комплекта
 
@@ -80,7 +84,7 @@ powershell -NoProfile -File .\deployment\keenetic\build.ps1
 
 Результат появится в `bin/release/`. Проверка пакета в Git Bash — `bash tests/install-release.sh`. Интерфейс проверяется отдельно через `node tests/panel-smoke.cjs` с установленными Playwright и Chromium. Используются тестовые данные. Проверки с внешними ядрами включаются переменными `BEAM2PK_TEST_XRAY` и `BEAM2PK_TEST_CORE`.
 
-Сборки по тегам `preview-*` предназначены для ручной установки с SHA-256. Стабильный канал `v*` требует действительной подписи Ed25519 для контрольных сумм. Подпись можно подготовить локально или настроить ключ в окружении `release` на GitHub. Подробности в [сценарии публикации](.github/workflows/release.yml).
+Сборки по тегам `preview-*` предназначены для ручной установки с SHA-256. Стабильный канал `v*` требует действительной подписи Ed25519 для контрольных сумм. Подпись можно подготовить локально или настроить ключ в окружении `release` на GitHub. См. [порядок подписания](signing/README.md) и [сценарий публикации](.github/workflows/release.yml).
 
 ## Лицензия и данные
 
