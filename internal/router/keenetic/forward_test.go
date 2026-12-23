@@ -57,10 +57,14 @@ func TestForwardCloseVerifiesFailedRemoval(t *testing.T) {
 func TestForwardSafety(t *testing.T) {
 	for _, fail := range []string{"", "ipset -exist add " + gate, "ipset -exist add " + lease, "-nvx"} {
 		var seq []string
+		tornDown := false
 		tr := &Trial{scope: "192.168.9.0/24"}
 		tr.run = func(cmd string) (string, error) {
 			seq = append(seq, cmd)
-			if len(seq) <= 4 {
+			if cmd == "ipset destroy "+gate {
+				tornDown = true
+			}
+			if len(seq) <= 4 || tornDown {
 				return "", nil
 			}
 			if fail != "" && strings.Contains(cmd, fail) {

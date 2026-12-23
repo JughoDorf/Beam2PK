@@ -99,3 +99,14 @@ func TestTUNNoReturn(t *testing.T) {
 		t.Fatal("silent tunnel")
 	}
 }
+
+func TestTUNMissingCounters(t *testing.T) {
+	reads := 0
+	tr := Trial{tunMAC: "02:00:00:00:00:21", run: func(cmd string) (string, error) {
+		reads++
+		return "1 5 MARK tcp", nil // UDP rule disappeared
+	}}
+	if err := tr.healthyTUN(&tunTraffic{}); err != ErrHooks || reads != 1 {
+		t.Fatal("missing rule", err, reads)
+	}
+}

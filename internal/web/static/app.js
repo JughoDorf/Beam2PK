@@ -129,6 +129,29 @@ const selected=()=>s.profiles.find(p=>p.id===s.selected);
 const networkReady=()=>!!(state.router&&state.profileRouting&&!state.localOnly&&s?.nativeXray&&s.providerRules&&s.hasXray&&!s.relay&&selected());
 const networkActive=()=>state.proxy.running&&state.proxy.network;
 const gatewayRunning=()=>!!(networkActive()||state.proxy.home||state.proxy.tunClient);
+// Keep one browser timer for both visible clocks. Derive time from the
+// router snapshot so a delayed callback never loses seconds.
+let clockTimer;
+function syncClock(){
+ clearTimeout(clockTimer);
+ if(!state||document.hidden)return;
+ const clocks=document.querySelectorAll('#gateway:not([hidden]) [data-vpn-time], #diagnostics:not([hidden]) [data-vpn-time]');
+ if(!clocks.length)return;
+ const p=state.proxy;
+ if(!p.running||p.retryAt||!p.since||!state.now){
+  for(const el of clocks)el.textContent='—';
+  return;
+ }
+ const origin=performance.now()-Math.max(0,Date.now()-received);
+ function tick(){
+  if(document.hidden)return;
+  const elapsed=performance.now()-origin;
+  const text=duration(p.since,state.now+Math.floor(elapsed/1000));
+  for(const el of clocks)if(el.textContent!==text)el.textContent=text;
+  clockTimer=setTimeout(tick,Math.ceil(1000-elapsed%1000));
+ }
+ tick();
+}
 function expire(){
  clearTimeout(expiry);
  if(!s)return;
@@ -217,7 +240,7 @@ function networkCard(box){
   !checking&&state.probe?button('configureNetwork',icon('power',22)+'Подключить VPN','powerButton primary'):'';
  const extra=(opt||waiting)?square('refreshHome','refresh','Обновить статус VPN'):!checking&&state.probe&&canTryTUN()?button('showTUN','Тест · 35 с','testButton'):'';
  const profile=selected();
- const footer=opt?'<div class="netInfo"><span title="Длительность на момент обновления">'+icon('clock',15)+'<b>'+duration(p.since,state.now)+'</b></span>'+
+ const footer=opt?'<div class="netInfo"><span title="Время с начала последнего подключения VPN">'+icon('clock',15)+'<b data-vpn-time>'+duration(p.since,state.now)+'</b></span>'+
   '<span>'+icon('shield',16)+'Проверка в '+timeOf(p.guardChecked)+'</span><span class="recovery">'+(opt.reconnect?'Автоповтор включён':'Без повторов')+'</span>'+
   button('listDevices',icon('users',16)+'Устройства')+'<a href="#diag">'+icon('activity',16)+'Нагрузка</a></div>':'';
  box.classList.add('network');
@@ -443,7 +466,7 @@ async function request(action,id='',extra={}){
   const res=await panelFetch(action?'/api/action':'/api/state',action?{method:'POST',signal:checking?.signal||reading?.signal,headers,body:JSON.stringify({action,id,revision:state.revision,...extra})}:{});
   if(tunTrial&&res.headers.get('X-Beam2PK-Trial')==='tun'){
    tunUntil=Date.now()+35000;
-   gateway();
+   gateway();syncClock();
    toast('TUN включён на этом устройстве. Проверьте сайт.');
   }
   const data=await res.json();
@@ -529,6 +552,8 @@ async function diagnose(){
   const res=await panelFetch('/api/diagnostics');
   const d=await res.json();
   if(!res.ok)throw Error(d.error);
+  // A manual snapshot can reveal a stop or reconnect from another device.
+  if(!busy&&!modal.open&&page==='diag'&&state.router&&(!!d.running!==state.proxy.running||d.running&&d.since!==state.proxy.since))await request();
   const mib=kib=>(kib/1024).toLocaleString('ru-RU',{maximumFractionDigits:1})+' МиБ';
   const ram=(d.ram/1048576).toFixed(1).replace('.',',')+' МиБ';
   const mode=d.home?.network;
@@ -554,7 +579,7 @@ async function diagnose(){
    ['Всего подписок',d.subscriptions],['Файлы профилей',!d.saved?'Нет импортированных':d.files?'На месте':'Нужна повторная загрузка']
   ];
   if(!state.router)facts.push(['Системный прокси и TUN','Не управляются панелью']);
-  if(d.home)facts.unshift(mode?[modeName(mode.mode)+' · IPv4',coverage(mode)]:d.home.tunClient?['TUN · IPv4','Одно устройство']:['Домашняя сеть','TProxy · IPv4'],['Время подключения',duration(state.proxy.since,d.time)],['Пакеты TCP / UDP',d.home.counted?d.home.tcp+' / '+d.home.udp:'Нет данных'],['Защита',stamp(d.home.checked)]);
+  if(d.home)facts.unshift(mode?[modeName(mode.mode)+' · IPv4',coverage(mode)]:d.home.tunClient?['TUN · IPv4','Одно устройство']:['Домашняя сеть','TProxy · IPv4'],['Время подключения',duration(d.since,d.time),true],['Пакеты TCP / UDP',d.home.counted?d.home.tcp+' / '+d.home.udp:'Нет данных'],['Защита',stamp(d.home.checked)]);
   if(d.memory){
    const m=d.memory;
    facts.unshift(['Память '+(d.engine==='Xray'?'Xray':'Mihomo')+' (RSS)',m.core?mib(m.core):d.running?'Нет данных':'Ядро остановлено'],
@@ -569,11 +594,11 @@ async function diagnose(){
   pane.innerHTML='<div class="diaghead"><span class="muted">'+stamp(d.time)+'</span>'+button('reloadDiag',icon('refresh',16)+'Обновить')+'</div>'+
    '<div class="overview '+(state.router?'router':'')+'">'+cards.map(([label,value,hint,percent,pic])=>'<article><div>'+(pic?icon(pic,16):'')+esc(label)+'</div><b>'+esc(value)+'</b><small>'+esc(hint)+'</small>'+(Number.isFinite(percent)?'<progress aria-label="'+esc(label)+'" max="100" value="'+percent+'"></progress>':'')+'</article>').join('')+'</div>'+
    (state.router?historyList(d.history)+updateBox(d):'')+
-   '<div class="facts">'+facts.map(([label,value])=>'<div class="fact"><span>'+label+'</span><b>'+esc(value)+'</b></div>').join('')+'</div>'+
+   '<div class="facts">'+facts.map(([label,value,clock])=>'<div class="fact"><span>'+label+'</span><b'+(clock?' data-vpn-time':'')+'>'+esc(value)+'</b></div>').join('')+'</div>'+
    button('report','Отчёт без личных данных','wide')+
    (protectedPanel?'<a class="wide passwordLink" href="/password">'+icon('key',16)+'Сменить пароль панели</a>':'');
  }catch(e){pane.innerHTML='<p class="copy">Не удалось получить сводку. Дождитесь окончания других операций и попробуйте снова.</p>'+button('reloadDiag','Повторить')}
- finally{snapshot=false}
+ finally{snapshot=false;syncClock()}
 }
 const sharing=()=>protectedPanel&&state?.router===true&&state.sharing===true;
 function shareTab(){
@@ -776,7 +801,7 @@ function render(){
  $('#nstar').textContent=s?s.profiles.filter(p=>p.favorite).length:0;
  $('#library').hidden=page!=='subs';$('#summary').hidden=$('#catalog').hidden=page==='subs'||page==='diag'||page==='share';
  $('#diagnostics').hidden=page!=='diag';
- gateway();proxyBar();probeInfo();
+ gateway();syncClock();proxyBar();probeInfo();
  sharePage();
  if(page==='diag'){if(!$('#diagnostics').hasChildNodes())diagnose();return}
  $('#diagnostics').replaceChildren();updateAllowed=false;
@@ -1069,5 +1094,10 @@ document.addEventListener('click',e=>{
 });
 $('#query').oninput=list;
 window.addEventListener('hashchange',()=>{$('#toast').hidden=true;$('#query').value='';filter='all';render()});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state&&!modal.open&&!busy)request()});
+window.addEventListener('pagehide',()=>clearTimeout(clockTimer));
+window.addEventListener('pageshow',e=>{if(e.persisted)syncClock()});
+document.addEventListener('visibilitychange',()=>{
+ syncClock();
+ if(!document.hidden&&state&&!modal.open&&!busy)request();
+});
 request();

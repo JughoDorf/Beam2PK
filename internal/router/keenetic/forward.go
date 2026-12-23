@@ -76,8 +76,8 @@ func (f *Forward) extend(initial bool) error {
 		if err := t.checkTUNPath(); err != nil {
 			return err
 		}
-		if !t.healthyTUN(&f.traffic) {
-			return ErrCheck
+		if err := t.healthyTUN(&f.traffic); err != nil {
+			return err
 		}
 		return f.renewSets(initial, t.sampleAddr())
 	}
@@ -158,21 +158,16 @@ func (f *Forward) Close() error {
 		return f.closeErr
 	}
 	f.closed = true
-	failed := false
 	for _, name := range []string{gate, lease} {
-		if _, e := f.t.run("ipset flush " + name); e != nil {
-			failed = true
-		}
+		f.t.run("ipset flush " + name)
 	}
 	ops := f.t.plan()
 	for i := len(ops) - 1; i >= 0; i-- {
-		if _, e := f.t.run(ops[i].undo); e != nil {
-			failed = true
-		}
+		f.t.undo(ops[i].undo)
 	}
-	// Keenetic may remove hooks or the TUN route first. Only accept a
-	// failed deletion after verifying the full state at the end of cleanup.
-	if failed && f.t.conflicts() != nil {
+	// Inspect the final state even when all commands succeeded. Keenetic
+	// can reload rules concurrently, or remove the TUN route before us.
+	if f.t.checkRules(true) != nil {
 		f.closeErr = ErrCleanup
 	}
 	return f.closeErr

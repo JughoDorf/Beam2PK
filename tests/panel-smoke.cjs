@@ -11,9 +11,10 @@ const dir=path.join(__dirname,'..','internal','web','static');
  for(const [width,native] of [[1280,true],[360,true],[1280,false]]){
   const page=await browser.newPage({viewport:{width,height:840},locale:'ru-RU'});
   const errors=[],calls=[];
-  let signedIn=false,deviceRequests=0,diagnosticRequests=0,networkStarts=0;
+  let requests=0,signedIn=false,deviceRequests=0,diagnosticRequests=0,networkStarts=0;
   const devices=[{ip:'192.168.9.21',mac:'02:10:10:10:10:21',name:'Телефон'},{ip:'192.168.9.22',mac:'02:10:10:10:10:22',name:'Ноутбук'},{ip:'192.168.9.23',mac:'02:10:10:10:10:23',name:'Телевизор <img src="/invalid">'}];
   let options={mode:'tun',scope:'client',clients:[],routing:{mode:'provider',direct:[],vpn:[]},reconnect:true};
+  page.on('request',()=>requests++);
   page.on('pageerror',e=>errors.push(String(e)));
   const state={router:true,sharing:native,library:[],version:'0.20.0-dev',revision:'a',proxy:{running:false},lifetime:120,now:Math.floor(Date.now()/1000)};
   const share={enabled:false,ready:false,endpoint:'home.example.org',port:51820,active:false,connected:false,viaVPN:false,lastHandshake:0,address:'10.7.0.2',message:'Сервер выключен.'};
@@ -78,7 +79,7 @@ const dir=path.join(__dirname,'..','internal','web','static');
    }
    if(p==='/api/diagnostics'){
     diagnosticRequests++;
-    const active=state.proxy.network,traffic=active?{home:{network:active,checked:state.now,tcp:278,udp:23,counted:true},running:true,confirmed:true,downloadBps:71000000,uploadBps:3100000}:{speedSource:'WAN',downloadBps:54000000,uploadBps:0};
+    const active=state.proxy.network,traffic=active?{since:state.proxy.since,home:{network:active,checked:state.now,tcp:278,udp:23,counted:true},running:true,confirmed:true,downloadBps:71000000,uploadBps:3100000}:{speedSource:'WAN',downloadBps:54000000,uploadBps:0};
     return r.fulfill({json:{time:state.now,nodes:0,profiles:0,passed:0,failed:0,saved:0,subscriptions:0,uptime:25,arch:'arm',os:'linux',engine:active?'Xray':'Mihomo',version:state.version,core:true,memory:{panel:9024,known:true,available:72400,total:120000,workers:1,heapMiB:32},cpu:8.1,...traffic,history:[{at:state.now,message:'Восстановлен доступ через VPN'},{at:state.now-35,message:'Временный прямой доступ'}],update:{available:true,message:'Доступна новая версия.'}}});
    }
    if(p==='/api/action'){
@@ -196,12 +197,39 @@ const dir=path.join(__dirname,'..','internal','web','static');
    assert.deepEqual(options.routing,{mode:'ru',direct:[],vpn:[]});
    assert.equal(options.reconnect,true);
    await inspect('homeTUN');
+   const clock=page.locator('#gateway [data-vpn-time]');
+   const before=await clock.innerText(),requestCount=requests;
+   assert.match(before,/^00:01:3[0-9]$/);
+   await page.waitForFunction(old=>document.querySelector('#gateway [data-vpn-time]').textContent!==old,before,{timeout:3500});
+   assert.equal(requests,requestCount,'VPN clock must not poll the panel');
+   if(width===1280){
+    const paused=await page.evaluate(()=>{
+     Object.defineProperty(document,'hidden',{value:true,configurable:true});
+     document.dispatchEvent(new Event('visibilitychange'));
+     return document.querySelector('#gateway [data-vpn-time]').textContent;
+    });
+    await page.waitForTimeout(1100);
+    assert.equal(await clock.innerText(),paused);
+    assert.equal(requests,requestCount);
+    const refresh=page.waitForResponse(r=>r.url().endsWith('/api/state'));
+    await page.evaluate(()=>{
+     delete document.hidden;
+     document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await refresh;
+   }
    assert.equal(diagnosticRequests,0);
    await click('a[href="#diag"]');
    await page.getByText('71 Мбит/с').waitFor();
    await page.getByText('Приём · TUN').waitFor();
    await page.getByText('Восстановлен доступ через VPN').waitFor();
    await inspect('metrics');
+   const clocks=page.locator('[data-vpn-time]');
+   const times=await clocks.allInnerTexts();
+   assert.deepEqual(times,[times[0],times[0]]);
+   await page.waitForFunction(old=>document.querySelector('#diagnostics [data-vpn-time]').textContent!==old,times[0],{timeout:3500});
+   const updated=await clocks.allInnerTexts();
+   assert.deepEqual(updated,[updated[0],updated[0]]);
    assert.equal(await page.locator('[data-do=showUpdate]').count(),0);
    assert.equal(diagnosticRequests,1);
    await click('a[href="#home"]');
@@ -210,6 +238,7 @@ const dir=path.join(__dirname,'..','internal','web','static');
    await page.getByText('Напрямую · переподключение').waitFor();
    assert.equal(await page.locator('[data-do=configureNetwork]').count(),0);
    await inspect('retry');
+   assert.equal(await clocks.count(),0);
    await click('[data-do=stop]');
    await page.locator('[data-do=showTUN]').waitFor();
    assert.deepEqual(calls.splice(1,6),Array(3).fill(['networkStart','stop']).flat());

@@ -77,9 +77,15 @@ func (t *Trial) tunReady() bool {
 // Verify the actual policy lookup and firewall hooks with empty gates
 // before admitting traffic. Repeat on each lease renewal.
 func (t *Trial) tunPath() bool {
-	return t.checkTUNPath() == nil
+	if t.checkTUNPath() != nil {
+		return false
+	}
+	_, _, ok := t.counts()
+	return ok
 }
 
+// Callers verify packet counters separately. On renewal healthyTUN
+// already needs that same snapshot to check for unanswered traffic.
 func (t *Trial) checkTUNPath() error {
 	if !t.tunReady() {
 		return ErrConflict
@@ -102,8 +108,7 @@ func (t *Trial) hooksPresent() bool {
 			}
 		}
 	}
-	_, _, ok := t.counts()
-	return ok
+	return true
 }
 
 // One private policy table. Keep the existing Keenetic firewall decisions
@@ -177,13 +182,16 @@ func (s *tunTraffic) observe(tx, rx uint64) bool {
 	s.tx, s.rx = tx, rx
 	return true
 }
-func (t *Trial) healthyTUN(s *tunTraffic) bool {
-	tx, rx, ok := t.TUNPackets()
-	if !ok {
-		return false
-	}
+func (t *Trial) healthyTUN(s *tunTraffic) error {
 	tcp, udp, seen := t.counts()
+	if !seen {
+		return ErrHooks
+	}
+	tx, rx, ok := t.TUNPackets()
 	// Linux can originate link traffic before a single client packet arrives.
 	// Judge unanswered requests using only the two gated IPv4 counters.
-	return seen && (tcp+udp == 0 || tx > 0) && s.observe(tcp+udp, rx)
+	if !ok || (tcp+udp != 0 && tx == 0) || !s.observe(tcp+udp, rx) {
+		return ErrCheck
+	}
+	return nil
 }

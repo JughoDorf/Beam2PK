@@ -82,7 +82,7 @@ func (a *app) diagnostics() obj {
 			geo = "provider"
 		}
 	}
-	result := obj{"geo": geo, "engine": name, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "core": core.Installed(), "files": files, "running": conn["running"], "confirmed": conn["confirmed"], "checked": conn["checked"], "viaRelay": conn["viaRelay"],
+	result := obj{"geo": geo, "engine": name, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "core": core.Installed(), "files": files, "running": conn["running"], "since": conn["since"], "confirmed": conn["confirmed"], "checked": conn["checked"], "viaRelay": conn["viaRelay"],
 		"ram": footprint, "uptime": int64(time.Since(a.started).Seconds()), "subscriptions": len(a.lib.Items), "profiles": count, "nodes": len(unique),
 		"passed": passed, "failed": failed, "saved": saved, "time": time.Now().Unix()}
 	if a.vpn != nil && a.vpn.link != nil {

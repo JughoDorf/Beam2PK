@@ -147,17 +147,29 @@ func (t *Trial) available(starting bool) error {
 	if _, e := os.Stat("/tmp/.xkeen/ready"); !os.IsNotExist(e) {
 		return ErrConflict
 	}
-	entries, e := os.ReadDir("/proc")
+	// Process order is irrelevant. Avoid sorting and allocating DirEntry
+	// objects and a fresh ReadFile buffer per PID on every lease renewal.
+	proc, e := os.Open("/proc")
 	if e != nil {
 		return ErrConflict
 	}
-	for _, ent := range entries {
-		name := ent.Name()
+	entries, e := proc.Readdirnames(-1)
+	proc.Close()
+	if e != nil {
+		return ErrConflict
+	}
+	var comm [64]byte
+	for _, name := range entries {
 		if name[0] < '0' || name[0] > '9' {
 			continue
 		}
-		b, _ := os.ReadFile("/proc/" + name + "/comm")
-		switch strings.TrimSpace(string(b)) {
+		f, err := os.Open("/proc/" + name + "/comm")
+		if err != nil {
+			continue
+		} // A short-lived process may have exited.
+		n, _ := f.Read(comm[:])
+		f.Close()
+		switch strings.TrimSpace(string(comm[:n])) {
 		case "b2core", "b2xcore":
 			if starting {
 				return ErrConflict
@@ -182,7 +194,7 @@ func (t *Trial) plan() []stage {
 	var ops []stage
 	add := func(create, remove string) { ops = append(ops, stage{create, remove}) }
 	for _, name := range []string{gate, lease} {
-		add("ipset create "+name+" hash:net family inet hashsize 64 maxelem 4 timeout 35", "ipset destroy "+name)
+		add("ipset create "+name+gateSpec, "ipset destroy "+name)
 	}
 	if t.ruFile != "" {
 		add(ruCreate, "ipset destroy "+ruSet)
@@ -220,6 +232,10 @@ func (t *Trial) plan() []stage {
 }
 
 func (t *Trial) conflicts() error {
+	return t.checkRules(false)
+}
+
+func (t *Trial) checkRules(repair bool) error {
 	if t.isTUN() {
 		for _, q := range []string{"iptables -t filter -S FORWARD", "iptables -t nat -S POSTROUTING"} {
 			out, e := t.run(q)
@@ -243,6 +259,12 @@ func (t *Trial) conflicts() error {
 		}
 		for _, word := range q.reserved {
 			if strings.Contains("\n"+out, word) {
+				if repair && (q.line == "iptables -t mangle -S" || q.line == "ipset list -n") {
+					if t.removeEmptyRules() {
+						return t.conflicts()
+					}
+					return errRulesBusy
+				}
 				return ErrConflict
 			}
 		}
@@ -259,7 +281,10 @@ func (t *Trial) install(ctx context.Context, dry bool, body func() error, retain
 	if t.localOnly || t.tunMAC != "" && !t.validTUNScope() || t.policy != nil && !t.validNetwork() || retain != nil && t.client.IsValid() && t.policy == nil && !t.validTUNScope() {
 		return ErrConflict
 	}
-	if err = t.conflicts(); err != nil {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = t.checkRules(!dry); err != nil {
 		return err
 	}
 	var undo []string
@@ -267,10 +292,14 @@ func (t *Trial) install(ctx context.Context, dry bool, body func() error, retain
 		if retain != nil && *retain && err == nil {
 			return
 		}
+		failed := false
 		for i := len(undo) - 1; i >= 0; i-- {
 			if t.undo(undo[i]) != nil {
-				err = ErrCleanup
+				failed = true
 			}
+		}
+		if failed && (dry || t.checkRules(true) != nil) {
+			err = ErrCleanup
 		}
 	}()
 	for _, op := range t.plan() {
@@ -321,6 +350,15 @@ func (t *Trial) install(ctx context.Context, dry bool, body func() error, retain
 func (t *Trial) undo(cmd string) error {
 	if _, err := t.run(cmd); err == nil {
 		return nil
+	}
+	// A temporary lock can leave a reference that blocks the later chain
+	// and set deletes. Retry only an exact rule we just installed, once.
+	if strings.HasPrefix(cmd, "iptables ") && strings.Contains(cmd, " -D ") {
+		if _, e := t.run(strings.Replace(cmd, " -D ", " -C ", 1)); e == nil {
+			if _, e = t.run(cmd); e == nil {
+				return nil
+			}
+		}
 	}
 	// Linux deletes the interface route when Xray exits first.
 	if t.isTUN() && strings.HasPrefix(cmd, "ip -4 route del ") {
@@ -423,7 +461,7 @@ func (t *Trial) runTimed(ctx context.Context, healthy func(context.Context) bool
 				child, cancel := context.WithTimeout(ctx, 4*time.Second)
 				ok := healthy(child)
 				if t.tunMAC != "" {
-					ok = ok && t.tunReady() && t.healthyTUN(&traffic) && child.Err() == nil
+					ok = ok && t.tunReady() && t.healthyTUN(&traffic) == nil && child.Err() == nil
 				}
 				cancel()
 				if !ok {

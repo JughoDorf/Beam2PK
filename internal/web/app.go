@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.20.0-dev"
+var Version = "0.20.2-dev"
 
 type app struct {
 	share       shareController
@@ -67,8 +67,35 @@ func NewWithPort(dir string, port int) (*app, error) {
 	}
 	return a, nil
 }
+
+// Serialize only the fields displayed by the panel. Keep raw profiles, nodes
+// and per-probe candidates out of the response.
+type profileView struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Country       string         `json:"country"`
+	Favorite      bool           `json:"favorite"`
+	Members       int            `json:"members"`
+	Network       string         `json:"network"`
+	Security      string         `json:"security"`
+	MS            int            `json:"ms"`
+	Ping          int            `json:"ping"`
+	ViaRelay      bool           `json:"viaRelay"`
+	RelayEligible bool           `json:"relayEligible"`
+	Backup        bool           `json:"backup"`
+	HTTPStatus    int            `json:"httpStatus"`
+	Omitted       int            `json:"omitted"`
+	Problem       string         `json:"problem"`
+	OnlyDirect    bool           `json:"onlyDirect"`
+	DirectProblem string         `json:"directProblem"`
+	Issues        map[string]int `json:"issues"`
+	Tested        int64          `json:"tested"`
+	Passed        int            `json:"passed"`
+	Session       bool           `json:"session"`
+}
+
 func (a *app) state() obj {
-	list := []obj{}
+	list := make([]obj, 0, len(a.lib.Items))
 	for _, s := range a.lib.Items {
 		list = append(list, obj{"id": s.ID, "title": s.Title, "kind": s.Kind, "status": s.Status(), "count": len(s.Profiles), "format": s.Format})
 	}
@@ -78,18 +105,22 @@ func (a *app) state() obj {
 	if s == nil {
 		return data
 	}
-	profiles := []obj{}
-	for _, p := range s.Profiles {
-		transport := strings.ToUpper(p.Network)
-		security := p.Security
+	profiles := make([]profileView, len(s.Profiles))
+	for i, p := range s.Profiles {
 		v := a.recent(s, p.ID)
-		ms := v.MS
-		profiles = append(profiles, obj{"id": p.ID, "name": p.Name, "country": p.Country, "favorite": p.Favorite, "members": len(p.Members), "network": transport, "security": security, "ms": ms, "ping": v.ApproxMS(), "viaRelay": v.ViaRelay, "relayEligible": eligible(p), "backup": v.Backup, "httpStatus": v.HTTPStatus,
-			"omitted": v.Omitted, "problem": v.Problem, "onlyDirect": v.OnlyDirect, "directProblem": v.DirectProblem, "issues": v.Issues, "tested": v.At, "passed": v.Passed, "session": v.Session})
+		profiles[i] = profileView{
+			ID: p.ID, Name: p.Name, Country: p.Country, Favorite: p.Favorite, Members: len(p.Members),
+			Network: strings.ToUpper(p.Network), Security: p.Security, MS: v.MS, Ping: v.ApproxMS(),
+			ViaRelay: v.ViaRelay, RelayEligible: eligible(p), Backup: v.Backup, HTTPStatus: v.HTTPStatus,
+			Omitted: v.Omitted, Problem: v.Problem, OnlyDirect: v.OnlyDirect, DirectProblem: v.DirectProblem,
+			Issues: v.Issues, Tested: v.At, Passed: v.Passed, Session: v.Session,
+		}
 	}
-	hasXray := probe.Xray().Installed()
+	var hasXray bool
 	if a.trial.Profiles() {
 		hasXray = probe.ProfileRunner(false).Installed()
+	} else {
+		hasXray = probe.Xray().Installed()
 	}
 	data["current"] = obj{"id": s.ID, "title": s.Title, "format": s.Format, "kind": s.Kind, "selected": s.Selected, "status": s.Status(), "connected": false, "profiles": profiles, "used": s.Used, "total": s.Total, "expires": s.Expires, "updated": s.Updated, "checked": s.Checked, "interval": s.Interval, "skipped": s.Skipped, "duplicates": s.Duplicates, "notice": s.Notice, "xrayJSON": s.Source.XrayJSON, "hasHWID": s.Source.HWID != "", "relay": s.RelayID, "splitRU": s.SplitRU, "nativeXray": s.NativeXray, "providerRules": s.ProviderRules, "hasXray": hasXray}
 	data["now"] = time.Now().Unix()
