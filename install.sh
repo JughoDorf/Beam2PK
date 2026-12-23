@@ -109,6 +109,33 @@ plan_quick(){
  esac
  case "$choice" in both|mihomo) require_file b2core mihomo ;; esac
 }
+# The saved command pins a trusted bootstrap. Resolve Latest once, verify
+# its Ed25519 signature and use one immutable tag for all remaining requests.
+resolve_quick(){
+ output=$(SSL_CERT_FILE=/opt/etc/ssl/certs/ca-certificates.crt GOMAXPROCS=1 GOMEMLIMIT=20MiB "$1" --latest-release="$pinned_tag") ||
+  die "Не удалось подтвердить последний подписанный выпуск. Панель сохранена."
+ set -f
+ set -- $output
+ set +f
+ [ "$#" = 4 ] && [ "$1" = "$pinned_repo" ] && valid_version "$2" ||
+  die "Неверный источник или версия выпуска."
+ for hash in "$3" "$4"; do
+  [ "${#hash}" = 64 ] && printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || die "Неверная сумма выпуска."
+ done
+ [ "$2" != "$pinned_tag" ] || [ "$3" = "$pinned_sha" ] || die "Архив закреплённого выпуска изменился."
+ target=$2
+ sum=$3
+ binary_sum=$4
+ release=https://github.com/$pinned_repo/releases/download/$target
+ echo "Последний подписанный выпуск Beam2PK $target ($arch)."
+}
+stage_panel(){
+ download "$name"
+ (cd "$work" && printf '%s  %s\n' "$sum" "$name" | sha256sum -c -) || die "Архив повреждён."
+ tar -xzOf "$work/$name" beam2pk > "$work/lab/beam2pk"
+ chmod 700 "$work/lab/beam2pk"
+ "$work/lab/beam2pk" --help >/dev/null 2>&1 || die "Сборка не запускается на этой модели."
+}
 quick_tools(){
  # Do not enable services, replace BusyBox or upgrade installed packages.
  # Use only the operator's configured Entware feeds, with explicit consent.
@@ -152,6 +179,7 @@ check_space(){
  # Worst measured peaks include the staged panel, one compressed engine
  # at a time, extracted files and a small reserve. Measure after backup too.
  required=100
+ if [ "$existing" = 1 ] && [ -z "$add_files" ]; then required=32; fi
  if [ "$need_xray" = 1 ] && [ "$need_mihomo" = 1 ]; then required=160; fi
  free_k=$(df -k /opt/etc | awk 'END {if (NF>=4) print $(NF-2)}')
  case "$free_k" in ''|*[!0-9]*) die "Не удалось проверить место на /opt." ;; esac
@@ -180,8 +208,7 @@ add_engines(){
   [ ! -e "$base/$f" ] && [ ! -L "$base/$f" ] &&
    ln "$work/lab/$f" "$base/$f" || die "Не удалось добавить $f без замены существующих файлов."
  done
- linking=0
- echo "Добавлены файлы:$add_files. Панель, пароль и действующие настройки сохранены."
+ # Keep these links provisional until the panel upgrade also succeeds.
 }
 ready(){
  "$svc" status >/dev/null 2>&1 &&
@@ -199,8 +226,7 @@ rollback(){
   echo "Ошибка запуска. Выполняется откат." >&2
   if [ -x "$svc" ]; then "$svc" stop || die "Проверьте службу и копию $bak."; fi
   if [ "$existing" = 1 ]; then
-   cp -p "$saved/beam2pk" "$work/old"
-   mv -f "$work/old" "$base/beam2pk"
+   if [ ! "$work/old" -ef "$base/beam2pk" ]; then mv -f "$work/old" "$base/beam2pk"; fi
    if [ "$running" = 1 ]; then "$svc" start; fi
   else
    if [ -f "$svc" ] && cmp -s "$svc" "$work/S99beam2pk"; then rm -f "$svc"; fi
@@ -211,6 +237,8 @@ rollback(){
 }
 main(){
  quick=0
+ stable=0
+ target=
  backed_up=0
  case "${1:-}" in
   --check|'') ;;
@@ -231,6 +259,7 @@ main(){
  running=0
  if [ -e "$svc" ] || [ -e "$base" ]; then
   [ -x "$svc" ] && [ -x "$base/beam2pk" ] && [ -f "$base/data/home-https.json" ] && grep -Fqx "base=$base" "$svc" && grep -Fq -- '--router-lab' "$svc" || die "Каталог или служба заняты другой установкой."
+  [ ! -L "$base/beam2pk" ] && [ ! -L "$base/data" ] || die "Проверьте каталог панели."
   existing=1
   if "$svc" status >/dev/null 2>&1; then running=1; fi
  fi
@@ -253,7 +282,18 @@ main(){
   echo "Панель https://$addr:$home_port/"
   if [ "${1:-}" = --check ]; then return 0; fi
  fi
- if [ "$quick" = 1 ] && [ -z "${add_files:-}" ]; then
+ if [ "$quick" = 1 ] && valid_version "$pinned_tag"; then
+  stable=1
+  idle
+  if [ "$existing" = 1 ] && "$base/beam2pk" --help 2>&1 | grep -q -- '-latest-release '; then
+   resolve_quick "$base/beam2pk"
+   if [ -z "$add_files" ] && printf '%s  %s\n' "$binary_sum" "$base/beam2pk" | sha256sum -c - >/dev/null 2>&1; then
+    echo "Уже установлена последняя версия. Перезапуск не требуется."
+    return 0
+   fi
+  fi
+  check_space
+ elif [ "$quick" = 1 ] && [ -z "${add_files:-}" ]; then
   echo "Панель и выбранные ядра уже установлены. Изменений нет."
   return 0
  fi
@@ -271,7 +311,7 @@ main(){
   return 0
  fi
  if [ "$quick" = 1 ]; then
-  echo "Beam2PK $pinned_tag · $arch · $choice"
+  echo "Установщик Beam2PK $pinned_tag · $arch · $choice"
  elif [ -n "${BUNDLE_DIR:-}" ]; then
   case "$BUNDLE_DIR" in /*) ;; *) die "Укажите абсолютный путь BUNDLE_DIR." ;; esac
   [ -r "$BUNDLE_DIR/checksums.txt" ] && [ -r "$BUNDLE_DIR/beam2pk-linux-$arch.tar.gz" ] || die "В BUNDLE_DIR нужны checksums.txt и архив beam2pk-linux-$arch.tar.gz."
@@ -300,22 +340,35 @@ main(){
  trap rollback EXIT
  trap 'exit 1' HUP INT TERM
  name=beam2pk-linux-$arch.tar.gz
- if [ "$quick" = 1 ]; then
-  sum=$pinned_sha
- else
+ mkdir -p "$work/lab/rules"
+ if [ "$quick" = 0 ]; then
   download checksums.txt
   manifest_sum
+ elif [ -z "$target" ]; then
+  sum=$pinned_sha
  fi
  if [ -n "${SHA256:-}" ]; then [ "$sum" = "$SHA256" ] || die "Не совпала закреплённая контрольная сумма."; fi
- download "$name"
- (cd "$work" && printf '%s  %s\n' "$sum" "$name" | sha256sum -c -) || die "Архив повреждён."
- mkdir -p "$work/lab/rules"
- tar -xzOf "$work/$name" beam2pk > "$work/lab/beam2pk"
- chmod 700 "$work/lab/beam2pk"
- "$work/lab/beam2pk" --help >/dev/null 2>&1 || die "Сборка не запускается на этой модели."
+ stage_panel
+ if [ "$stable" = 1 ]; then
+  if [ -z "$target" ]; then
+   # Older panels have no verifier. Only execute the SHA-pinned bootstrap.
+   resolve_quick "$work/lab/beam2pk"
+   if [ "$target" != "$pinned_tag" ]; then
+    if [ -n "${SHA256:-}" ]; then die "Версия не совпала с закреплённой."; fi
+    stage_panel
+   fi
+  fi
+  printf '%s  %s\n' "$binary_sum" "$work/lab/beam2pk" | sha256sum -c - >/dev/null || die "Ошибка проверки файла панели."
+ fi
  if [ "$quick" = 1 ]; then
   prepare_engines
-  if [ "$existing" = 1 ]; then add_engines; return 0; fi
+  if [ "$existing" = 1 ]; then
+   if [ -n "$add_files" ]; then add_engines; fi
+   if [ "$stable" = 1 ]; then install_panel; fi
+   linking=0
+   echo "Настройки, подписки и установленные ядра сохранены."
+   return 0
+  fi
  fi
  install_panel
 }
@@ -334,8 +387,13 @@ install_panel(){
  if [ "$existing" = 1 ]; then
   if cmp -s "$base/beam2pk" "$work/lab/beam2pk"; then echo "Уже установлена эта сборка."; return 0; fi
   idle
-  "$svc" stop
+  cmp -s "$saved/beam2pk" "$base/beam2pk" || die "Панель изменилась во время установки."
+  if "$svc" status >/dev/null 2>&1; then current=1; else current=0; fi
+  [ "$current" = "$running" ] || die "Состояние службы изменилось. Повторите установку."
+  # Keep the previous inode for rollback even if free space runs out.
+  ln "$base/beam2pk" "$work/old" || die "Не удалось сохранить предыдущую версию."
   switched=1
+  if [ "$running" = 1 ]; then "$svc" stop; fi
   mv -f "$work/lab/beam2pk" "$base/beam2pk"
   if [ "$running" = 0 ]; then switched=0; echo "Панель обновлена и оставлена выключенной."; return 0; fi
  else
@@ -365,7 +423,9 @@ install_panel(){
   if ready; then
    switched=0
    echo "Панель доступна https://$addr:$home_port/"
-   if [ "$quick" = 1 ]; then
+   if [ "$existing" = 1 ]; then
+    echo "Панель обновлена."
+   elif [ "$quick" = 1 ]; then
     echo "Ядра подготовлены ($choice). Добавьте подписку в панели. VPN пока выключен."
    else
     if [ ! -x "$base/b2xcore" ]; then echo "Для Xray JSON добавьте проверенное ядро $base/b2xcore ($arch)."; fi

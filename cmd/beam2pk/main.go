@@ -4,6 +4,7 @@ import (
 	"beam2pk/internal/engineinstall"
 	"beam2pk/internal/probe"
 	"beam2pk/internal/router/keenetic"
+	"beam2pk/internal/update"
 	"beam2pk/internal/watchdog"
 	"beam2pk/internal/web"
 	"bytes"
@@ -11,6 +12,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -56,7 +58,19 @@ func main() {
 		engine = name
 		return nil
 	})
+	latest := flag.String("latest-release", "", "Installer only: check the signed stable release")
 	flag.Parse()
+	if *latest != "" {
+		if len(os.Args) != 2 || flag.NArg() != 0 {
+			log.Fatal("Используйте установщик Beam2PK")
+		}
+		release, err := update.LatestRelease(*latest)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(release)
+		return
+	}
 	if engine != "" {
 		if len(os.Args) != 2 || flag.NArg() != 0 {
 			log.Fatal("Используйте установщик Beam2PK")

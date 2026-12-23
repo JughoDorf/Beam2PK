@@ -7,6 +7,9 @@ mkdir dist
 cp LICENSE THIRD_PARTY_NOTICES.md dist/
 flags="-s -w"
 if [[ "$RELEASE_TAG" == v* ]]; then
+  key=$(cat signing/ed25519.pub)
+  [[ $key =~ ^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$ ]]
+  flags+=" -X beam2pk/internal/update.releaseRepo=$GITHUB_REPOSITORY -X beam2pk/internal/update.releaseKey=$key"
   flags+=" -X beam2pk/internal/update.buildTag=$RELEASE_TAG -X beam2pk/internal/web.Version=${RELEASE_TAG#v}"
 else
   flags+=" -X beam2pk/internal/web.Version=${RELEASE_TAG#preview-}-preview"

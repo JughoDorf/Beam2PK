@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.20.2-dev"
+var Version = "0.20.3-dev"
 
 type app struct {
 	share       shareController

@@ -233,6 +233,55 @@ func stage(dir string, body io.Reader, digest string) (name string, err error) {
 	return path, nil
 }
 
+func releaseClient() *http.Client {
+	tr := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 32768, TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 10 * time.Second}
+	c := &http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) > 4 || !allowed(req.URL) {
+			return errSource
+		}
+		return nil
+	}}
+	return c
+}
+
+// Bound at build time for stable packages. Never take a trust key from
+// the downloaded metadata or from a subscription.
+var releaseRepo, releaseKey string
+
+func LatestRelease(floor string) (string, error) {
+	src, e := parseSource([]byte(releaseRepo + " " + releaseKey))
+	if e != nil || !versionPattern.MatchString(floor) || !versionPattern.MatchString(buildTag) {
+		return "", errDisabled
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	c := releaseClient()
+	defer c.CloseIdleConnections()
+	root := "https://github.com/" + src.repo + "/releases/latest/download/"
+	manifest, e := small(ctx, c, root+"checksums.txt", 32768)
+	if e != nil {
+		return "", e
+	}
+	sig, e := small(ctx, c, root+"checksums.sig", ed25519.SignatureSize)
+	if e != nil {
+		return "", e
+	}
+	return installerTarget(src, manifest, sig, runtime.GOARCH, floor, buildTag)
+}
+
+func installerTarget(src source, manifest, sig []byte, arch, floor, current string) (string, error) {
+	name := "beam2pk-linux-" + arch
+	tag, archive, e := verify(src, manifest, sig, name+".tar.gz", "")
+	if e != nil || !versionPattern.MatchString(floor) || !versionPattern.MatchString(current) || newer(floor, tag) || newer(current, tag) {
+		return "", errSignature
+	}
+	_, binary, e := verify(src, manifest, sig, name, "")
+	if e != nil {
+		return "", e
+	}
+	return strings.Join([]string{src.repo, tag, archive, binary}, " "), nil
+}
+
 func helper(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/opt/bin/sh", append([]string{"-c", strings.ReplaceAll(replace, "\r\n", "\n"), "beam2pk-update"}, args...)...)
 	cmd.Dir = base
@@ -250,14 +299,8 @@ func Apply(parent context.Context) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(parent, 75*time.Second)
 	defer cancel()
-	tr := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 32768, TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 10 * time.Second}
-	defer tr.CloseIdleConnections()
-	c := &http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) > 4 || !allowed(req.URL) {
-			return errSource
-		}
-		return nil
-	}}
+	c := releaseClient()
+	defer c.CloseIdleConnections()
 	root := "https://github.com/" + src.repo + "/releases/"
 	name := "beam2pk-linux-" + runtime.GOARCH
 	manifest, e := small(ctx, c, root+"latest/download/checksums.txt", 32768)

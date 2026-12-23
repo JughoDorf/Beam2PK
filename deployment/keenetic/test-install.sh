@@ -55,7 +55,9 @@ curl(){
    cat "$TEST_DIR/bundle/checksums.txt" >>"$path" ;;
   https://github.com/fixture/Beam2PK/releases/download/v1.2.3/beam2pk-linux-arm64.tar.gz)
    cp "$TEST_DIR/bundle/beam2pk-linux-arm64.tar.gz" "$path" ;;
-  https://github.com/fixture/Beam2PK/releases/download/preview-0.20.1/beam2pk-linux-arm64.tar.gz)
+  https://github.com/fixture/Beam2PK/releases/download/v0.20.3/beam2pk-linux-arm64.tar.gz)
+   cp "$TEST_DIR/bootstrap.tar.gz" "$path" ;;
+  https://github.com/fixture/Beam2PK/releases/download/v0.20.4/beam2pk-linux-arm64.tar.gz|https://github.com/fixture/Beam2PK/releases/download/preview-0.20.1/beam2pk-linux-arm64.tar.gz)
    cp "$TEST_DIR/bundle/beam2pk-linux-arm64.tar.gz" "$path"
    if [ -f "$TEST_DIR/damage" ]; then echo bad >>"$path"; fi ;;
   *) return 1 ;;
@@ -82,7 +84,7 @@ cat >pkg/S99beam2pk <<EOF
 # --router-lab
 base=$box/opt/etc/beam2pk/lab
 case "\$1" in
- start|restart) touch "$box/started";;
+ start|restart) echo start >>"$box/starts"; touch "$box/started";;
  stop) rm -f "$box/started";;
  status) test -f "$box/started";;
 esac
@@ -253,3 +255,67 @@ grep -q old-panel "$base/beam2pk"
 grep -q custom "$base/b2core"
 grep -q password "$base/data/home-https.json"
 echo "Quick installer, integrity, disk space and engine rollback OK"
+
+# Transition from legacy quick to a signed stable build, then use the exact
+# same command after Latest moves. No installer overwrites a user data file.
+printf '8443\n' >"$base/data/home-port"
+export LAN_PORT=8443
+mkdir -p "$base/data/nested"
+for f in subs.json settings.json peers.json share-wan nested/profile update.conf; do echo fixture >"$base/data/$f"; done
+echo trust >"$base/update.conf"
+cp -a "$base/data" expected-data
+saved_state(){
+ diff -r expected-data "$base/data"
+ grep -qx trust "$base/update.conf"
+ grep -q custom "$base/b2core"
+ grep -qx geo "$base/geoip.dat"
+}
+sed -i '/^ --help)/c\ --help) echo "  -latest-release string"; exit 0 ;;\n --latest-release=v0.20.3) cat "$TEST_DIR/latest";;' pkg/beam2pk
+make_stable(){
+ tar -czf "bundle/$archive" -C pkg beam2pk setup-home.sh S99beam2pk start-lab.sh start-local.sh beam2pk-share.sh rules
+ printf 'fixture/Beam2PK %s %s %s\n' "$1" "$(sha256sum "bundle/$archive"|cut -d' ' -f1)" "$(sha256sum pkg/beam2pk|cut -d' ' -f1)" >latest
+}
+make_stable v0.20.3
+cp "bundle/$archive" bootstrap.tar.gz
+cp install.sh bundle/
+bash pin-installer.sh bundle fixture/Beam2PK v0.20.3
+quick 0030
+cmp "$base/beam2pk" pkg/beam2pk
+saved_state
+diff -r expected-data opt/root/backup-beam2pk-20261223-0030/etc/beam2pk/lab/data
+test -f started
+n=$(wc -l < starts)
+quick 0030
+test "$n" = "$(wc -l < starts)"
+cp "$base/beam2pk" previous
+echo '# updated' >>pkg/beam2pk
+make_stable v0.20.4
+if TEST_ACTIVE=b2xcore quick 0031; then exit 1; fi
+test ! -e opt/root/backup-beam2pk-20261223-0031
+touch damage
+if quick 0032; then exit 1; fi
+rm damage
+cmp "$base/beam2pk" previous
+touch fail
+if quick 0033; then exit 1; fi
+rm fail
+cmp "$base/beam2pk" previous
+test -f started
+saved_state
+quick 0034
+cmp "$base/beam2pk" pkg/beam2pk
+saved_state
+test -f started
+rm started
+cp previous "$base/beam2pk"
+quick 0035
+test ! -e started
+cmp "$base/beam2pk" pkg/beam2pk
+saved_state
+# Old bootstrap is also usable for a clean install after a newer release.
+CLOCK=20261223-0036 bash install.sh --uninstall
+export LAN_PORT=8088
+quick 0037 xray
+cmp "$base/beam2pk" pkg/beam2pk
+test -x "$base/b2xcore" && test ! -e "$base/b2core"
+echo "Signed quick upgrade, no-op, rollback, service state and fresh install OK"

@@ -104,3 +104,31 @@ func TestStageAtomic(t *testing.T) {
 		t.Fatal("wrong file", e)
 	}
 }
+
+func TestInstallerTarget(t *testing.T) {
+	pub, priv, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	src := source{"fixture/Beam2PK", pub}
+	line := strings.Repeat("a", 64) + "  beam2pk-linux-arm64"
+	data := []byte("# Beam2PK fixture/Beam2PK v0.20.11\n" + line + "\n" + line + ".tar.gz\n")
+	sig := ed25519.Sign(priv, data)
+	for _, current := range []string{"v0.20.3", "v0.20.11"} {
+		target, e := installerTarget(src, data, sig, "arm64", "v0.20.3", current)
+		if e != nil || target != "fixture/Beam2PK v0.20.11 "+strings.Repeat("a", 64)+" "+strings.Repeat("a", 64) {
+			t.Fatal(target, e)
+		}
+	}
+	for _, bad := range []struct{ arch, floor, current string }{
+		{"arm", "v0.20.3", "v0.20.3"}, {"arm64", "v1.0.0", "v0.20.3"}, {"arm64", "v0.20.3", "v0.20.12"}, {"arm64", "bad", "v0.20.3"},
+	} {
+		if _, e := installerTarget(src, data, sig, bad.arch, bad.floor, bad.current); e == nil {
+			t.Fatal(bad)
+		}
+	}
+	sig[0] ^= 1
+	if _, e := installerTarget(src, data, sig, "arm64", "v0.20.3", "v0.20.3"); e == nil {
+		t.Fatal("invalid signature accepted")
+	}
+}
