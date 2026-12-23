@@ -23,6 +23,7 @@ type networkOptions struct {
 	Clients   []string           `json:"clients"`
 	Routing   probe.RouteOptions `json:"routing"`
 	Reconnect bool               `json:"reconnect"`
+	AutoStart bool               `json:"autoStart"`
 }
 
 func (o networkOptions) validate() error {
@@ -51,14 +52,14 @@ func (a *app) networkSettings() networkOptions {
 	if a.vpn != nil && a.vpn.network != nil {
 		return *a.vpn.network
 	}
-	var o networkOptions
+	o := networkOptions{AutoStart: a.boot != nil}
 	file := filepath.Join(a.dir, "network.json")
 	if info, e := os.Lstat(file); e == nil && info.Mode().IsRegular() && info.Size() < 128*1024 {
 		if b, e := os.ReadFile(file); e == nil && json.Unmarshal(b, &o) == nil && o.validate() == nil {
 			return o
 		}
 	}
-	return networkOptions{Mode: "tun", Scope: "client", Routing: probe.RouteOptions{Mode: "provider"}, Reconnect: true}
+	return networkOptions{Mode: "tun", Scope: "client", Routing: probe.RouteOptions{Mode: "provider"}, Reconnect: true, AutoStart: a.boot != nil}
 }
 func (a *app) storeOptions(o networkOptions) error {
 	f, e := os.CreateTemp(a.dir, ".network-*.tmp")
@@ -67,6 +68,9 @@ func (a *app) storeOptions(o networkOptions) error {
 	}
 	defer os.Remove(f.Name())
 	e = json.NewEncoder(f).Encode(o)
+	if e == nil && o.AutoStart {
+		e = f.Sync()
+	}
 	if f.Close() != nil || e != nil || os.Rename(f.Name(), filepath.Join(a.dir, "network.json")) != nil {
 		return errDisk
 	}
@@ -109,18 +113,29 @@ func (a *app) networkStart(r *http.Request, s *subs.Subscription, c command) (bo
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	scoped, e := a.trial.Network(ctx, o.Mode, o.Scope, o.Clients, ip)
-	if e != nil {
+	v := &homeVPN{direct: networkDirectOK, network: o, reconnect: o.Reconnect, tunClient: ip, profile: s.Selected, subscription: s.ID}
+	if o.AutoStart && a.boot == nil {
+		return false, "", errBoot
+	}
+	if e := a.bindNetwork(ctx, v); e != nil {
 		return false, "", e
 	}
-	v := &homeVPN{direct: networkDirectOK, network: o, reconnect: o.Reconnect, tunClient: ip, profile: s.Selected, subscription: s.ID}
-	v.capture = func(parent context.Context) (forwarding, error) { return scoped.NetworkForward(parent) }
-	changed, drop, e := a.connectNetwork(ctx, s, v, true)
-	if e == nil && a.vpn == v && a.storeOptions(*o) != nil {
-		a.stop("Не удалось сохранить параметры сети. VPN отключён.")
-		return false, "", errDisk
+	return a.connectNetwork(ctx, s, v, true)
+}
+
+func (a *app) bindNetwork(ctx context.Context, v *homeVPN) error {
+	o := v.network
+	scoped, err := a.trial.Network(ctx, o.Mode, o.Scope, o.Clients, v.tunClient)
+	if err != nil {
+		return err
 	}
-	return changed, drop, e
+	mac := scoped.NetworkClientMAC()
+	if v.booting && mac != v.clientMAC {
+		return keenetic.ErrPeer
+	}
+	v.clientMAC = mac
+	v.capture = func(parent context.Context) (forwarding, error) { return scoped.NetworkForward(parent) }
+	return nil
 }
 
 func (a *app) connectNetwork(ctx context.Context, s *subs.Subscription, v *homeVPN, fresh bool) (bool, string, error) {
@@ -156,10 +171,13 @@ func (a *app) connectNetwork(ctx context.Context, s *subs.Subscription, v *homeV
 	}
 	a.conn = connection{core: core, best: name, since: time.Now().Unix(), expires: s.Expires}
 	a.confirm(s.Selected, res)
+	booting := v.booting
 	changed, drop, e := a.activateGateway(ctx, s, core, v, fresh, true)
 	if e == nil {
 		msg := strings.ToUpper(v.network.Mode) + " включён"
-		if !fresh {
+		if booting {
+			msg += " после перезагрузки роутера"
+		} else if !fresh {
 			msg = "Соединение восстановлено"
 			if v.failedExit != "" && name != v.failedExit {
 				msg += " через другой узел профиля"

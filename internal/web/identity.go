@@ -25,6 +25,7 @@ import (
 )
 
 var errIdentityFile = errors.New("Не удалось открыть ключ и настройки HTTPS. Проверьте адрес домашней сети и файл доступа.")
+var ErrEarlyClock = errors.New("Системное время раньше начала действия сертификата HTTPS.")
 var errPassword = errors.New("Используйте пароль от 6 до 128 символов без пробелов по краям.")
 
 const homeFile = "home-https.json"
@@ -132,8 +133,11 @@ func readIdentity(dir string, addr netip.Addr) (identity, tls.Certificate, error
 		return id, pair, errIdentityFile
 	}
 	leaf, e := x509.ParseCertificate(id.Certificate)
-	if e != nil || !key.PublicKey.Equal(leaf.PublicKey) || leaf.VerifyHostname(addr.String()) != nil || time.Now().Before(leaf.NotBefore) || time.Now().After(leaf.NotAfter) {
+	if e != nil || !key.PublicKey.Equal(leaf.PublicKey) || leaf.VerifyHostname(addr.String()) != nil || time.Now().After(leaf.NotAfter) {
 		return id, pair, errIdentityFile
+	}
+	if time.Now().Before(leaf.NotBefore) {
+		return id, pair, ErrEarlyClock
 	}
 	pair = tls.Certificate{Certificate: [][]byte{id.Certificate}, PrivateKey: key, Leaf: leaf}
 	return id, pair, nil

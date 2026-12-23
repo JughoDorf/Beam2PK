@@ -33,6 +33,11 @@ func (a *app) stop(message string) {
 	if a.vpn != nil {
 		v := a.vpn
 		a.vpn = nil
+		// SIGTERM during a router reboot must leave the last successful
+		// activation intact. An explicit stop or terminal failure disarms it.
+		if !a.closing && v.network != nil && v.network.AutoStart && a.disarmBoot() != nil {
+			message = "VPN выключен. Не удалось удалить отметку автозапуска. Проверьте накопитель."
+		}
 		if v.link != nil && v.link.Close() != nil {
 			a.record(message)
 			message = keenetic.ErrCleanup.Error()
@@ -78,6 +83,7 @@ func (a *app) connectionState() obj {
 	status := obj{"running": running, "home": running && a.vpn != nil, "confirmed": confirmed, "checked": a.conn.checked, "automatic": a.conn.automatic, "address": net.JoinHostPort("127.0.0.1", strconv.Itoa(a.port)),
 		"viaRelay": a.conn.viaRelay, "omitted": a.conn.omitted, "since": a.conn.since, "message": a.conn.message}
 	if a.vpn != nil && a.vpn.link == nil {
+		status["booting"] = a.vpn.booting
 		status["route"] = "DIRECT"
 		status["retryAt"] = a.vpn.retryAt.Unix()
 		status["attempt"] = a.vpn.failures
@@ -101,8 +107,17 @@ func (a *app) connectionState() obj {
 	return status
 }
 
+func (a *app) interruptRetry() {
+	a.trialMu.Lock()
+	defer a.trialMu.Unlock()
+	if a.cancelRetry != nil {
+		a.cancelRetry()
+	}
+}
+
 // Shutdown does not affect any other VPN application.
 func (a *app) Shutdown() {
+	a.interruptRetry()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.closing = true
@@ -112,6 +127,11 @@ func (a *app) Shutdown() {
 func (a *app) sessionAction(ctx context.Context, s *subs.Subscription, c command) (bool, string, error) {
 	if c.Action == "stop" {
 		a.stop("")
+		// Also cancel any leftover marker when invoked via --vpn-off
+		// before a scheduled start or after a failed initialization.
+		if a.trial != nil && a.trial.Profiles() && !a.trial.LocalOnly() && a.disarmBoot() != nil {
+			return false, "", errDisk
+		}
 		return false, "", nil
 	}
 	if c.Action == "autoStart" {

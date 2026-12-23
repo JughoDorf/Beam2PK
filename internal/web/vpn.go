@@ -27,6 +27,8 @@ type checks interface {
 	Close()
 }
 type homeVPN struct {
+	booting                           bool
+	clientMAC                         string
 	network                           *networkOptions
 	subscription, profile, failedExit string
 	tunClient                         netip.Addr
@@ -155,17 +157,21 @@ func (a *app) startHome(ctx context.Context, s *subs.Subscription, c command, re
 	return a.activateGateway(ctx, s, core, v, resume == nil, changed)
 }
 
+func (a *app) startChecks(v *homeVPN) (checks, error) {
+	return watchdog.Start(func(parent context.Context) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if parent.Err() == nil && !a.closing && a.vpn == v {
+			a.checkHome(parent, v, false)
+		}
+	}, true)
+}
+
 // Both modes must own a live cron schedule before opening the packet gates.
 func (a *app) activateGateway(ctx context.Context, s *subs.Subscription, core probe.GatewaySession, v *homeVPN, fresh, changed bool) (bool, string, error) {
 	abort := func(e error) (bool, string, error) { a.stop(e.Error()); a.live = nil; return false, "", e }
 	if fresh {
-		job, e := watchdog.Start(func(parent context.Context) {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if parent.Err() == nil && !a.closing && a.vpn == v {
-				a.checkHome(parent, v, false)
-			}
-		}, true)
+		job, e := a.startChecks(v)
 		if e != nil {
 			return abort(e)
 		}
@@ -188,6 +194,22 @@ func (a *app) activateGateway(ctx context.Context, s *subs.Subscription, core pr
 	if !core.Alive() || ctx.Err() != nil || !v.jobs.Alive() || !canProbe(s) {
 		return abort(errors.New("Включение отменено. Проверьте соединение и защиту."))
 	}
+	if v.network != nil {
+		if fresh && a.storeOptions(*v.network) != nil {
+			return abort(errDisk)
+		}
+		if v.network.AutoStart {
+			if err := a.armBoot(s, v); err != nil {
+				return abort(err)
+			}
+			if ctx.Err() != nil || !v.link.Valid() || !v.jobs.Alive() || !core.Alive() {
+				return abort(errBoot)
+			}
+		}
+	}
+	v.booting = false
+	v.retryAt = time.Time{}
+	a.conn.checked = v.last
 	// Only wait for an exit event. No polling, intervals or telemetry in Beam2PK.
 	go func() {
 		<-core.Done()
@@ -296,6 +318,10 @@ func (a *app) suspend(v *homeVPN, reason string) {
 	}
 	e := v.link.Close()
 	v.link = nil
+	if v.network != nil && v.network.AutoStart && a.disarmBoot() != nil {
+		a.stop(errDisk.Error())
+		return
+	}
 	if e != nil {
 		a.record(reason)
 		a.stop(keenetic.ErrCleanup.Error())
@@ -327,8 +353,8 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 		return
 	}
 	s := a.lib.Current()
-	if a.closing || v.tunClient.IsValid() && v.network == nil || !v.jobs.Alive() || !canProbe(s) || !v.reconnect ||
-		v.network != nil && (!v.network.Reconnect || v.subscription != s.ID || v.profile != s.Selected) {
+	if a.closing || v.tunClient.IsValid() && v.network == nil || !v.jobs.Alive() || !canProbe(s) || !v.reconnect && !v.booting ||
+		v.network != nil && (!v.network.Reconnect && !v.booting || v.subscription != s.ID || v.profile != s.Selected) {
 		a.stop("Автоподключение остановлено. Трафик идёт напрямую.")
 		return
 	}
@@ -340,7 +366,26 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 		timeout = 55 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
+	a.trialMu.Lock()
+	a.cancelRetry = cancel
+	a.trialMu.Unlock()
+	defer func() {
+		cancel()
+		a.trialMu.Lock()
+		a.cancelRetry = nil
+		a.trialMu.Unlock()
+	}()
+	if v.booting && v.capture == nil {
+		if err := a.bindNetwork(ctx, v); err != nil {
+			if errors.Is(err, keenetic.ErrPeer) {
+				v.retryAt = time.Now().Add(30 * time.Second)
+				a.conn.message = "Ожидание выбранных устройств. Интернет работает напрямую."
+				return
+			}
+			a.stop("Не удалось подтвердить домашнюю сеть. Автозапуск отменён.")
+			return
+		}
+	}
 	if !v.direct(ctx) {
 		v.retryAt = time.Now().Add(30 * time.Second)
 		a.conn.message = "Нет связи с провайдером. VPN выключен до восстановления интернета."
@@ -374,7 +419,7 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 		}
 		a.vpn = v
 	}
-	if v.network == nil && v.failures >= 5 || !v.jobs.Alive() || !canProbe(s) ||
+	if !v.reconnect || v.network == nil && v.failures >= 5 || !v.jobs.Alive() || !canProbe(s) ||
 		errors.Is(e, errDisk) || errors.Is(e, errAction) || errors.Is(e, probe.ErrProfile) || errors.Is(e, subs.ErrExpired) ||
 		errors.Is(e, keenetic.ErrConflict) || errors.Is(e, keenetic.ErrCleanup) || errors.Is(e, probe.ErrGatewayPort) {
 		a.stop("Переподключение остановлено. Проверьте профиль и состояние сети.")

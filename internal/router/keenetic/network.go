@@ -122,6 +122,15 @@ type networkPolicy struct {
 	sample      netip.Addr
 }
 
+// A single-device rule must stay pinned to the IP and MAC that originally
+// passed the HTTPS peer check. Never reuse an address after a DHCP change.
+func (t *Trial) NetworkClientMAC() string {
+	if t != nil && t.policy != nil && t.policy.scope == "client" && t.validNetwork() {
+		return t.policy.sources[0]
+	}
+	return ""
+}
+
 // Freeze scope once per activation. In particular a retry after a node
 // failure may only use this same policy, never fall back to a bridge plan.
 func (t *Trial) Network(ctx context.Context, mode, scope string, clients []string, client netip.Addr) (*Trial, error) {

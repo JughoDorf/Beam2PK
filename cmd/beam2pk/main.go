@@ -132,6 +132,17 @@ func main() {
 			adapter = keenetic.Local()
 		} else {
 			adapter, err = keenetic.New()
+			// Entware can start before br0 receives its address. Bound the
+			// foreground wait to the real home server, never the setup CLI.
+			if *home && *trial {
+				for _, seconds := range []int{1, 2, 4, 8, 15} {
+					if err == nil {
+						break
+					}
+					time.Sleep(time.Duration(seconds) * time.Second)
+					adapter, err = keenetic.New()
+				}
+			}
 		}
 		if err != nil {
 			log.Fatal(err)
@@ -211,11 +222,30 @@ func main() {
 	defer h.Shutdown()
 	srv.BaseContext = func(net.Listener) context.Context { return ctx }
 	if *home {
-		if err := h.EnableSharing(); err != nil {
-			log.Print(err)
+		shareErr := h.EnableSharing()
+		if shareErr != nil {
+			log.Print(shareErr)
 		}
-		if err := startHome(ctx, *dir, *addr, h); err != nil {
+		err = startHome(ctx, *dir, *addr, h)
+		// Routers without an RTC may need NTP after cold boot. Do not
+		// bypass TLS validation or enable interception while waiting.
+		for _, seconds := range []int{1, 2, 4, 8, 15, 30} {
+			if !errors.Is(err, web.ErrEarlyClock) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(seconds) * time.Second):
+				err = startHome(ctx, *dir, *addr, h)
+			}
+		}
+		if err != nil {
 			log.Printf("Домашний HTTPS отключён. Доступ через SSH сохранён. %v", err)
+		} else if *trial && *profiles && shareErr == nil {
+			if err := h.EnableBootResume(); err != nil {
+				log.Print(err)
+			}
 		}
 	}
 	go func() { <-ctx.Done(); srv.Close() }()

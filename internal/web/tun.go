@@ -132,6 +132,8 @@ func (a *app) prepareTUN(ctx context.Context, s *subs.Subscription, short bool) 
 	return a.prepareNetwork(ctx, s, networkOptions{Mode: "tun"}, "", short)
 }
 
+type networkLauncher func(context.Context, *subs.Subscription, networkOptions, string, bool, subs.Profile, []subs.Node) (probe.Session, probe.Result, string, error)
+
 func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networkOptions, exclude string, short bool) (probe.Session, probe.Result, string, error) {
 	var targets []subs.Profile
 	for _, p := range s.Profiles {
@@ -153,6 +155,13 @@ func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networ
 	if s.Expires > 0 && s.Expires <= time.Now().Unix()+95 {
 		return nil, probe.Result{}, "", subs.ErrExpired
 	}
+	if a.openNetwork == nil {
+		return nil, probe.Result{}, "", probe.ErrCore
+	}
+	return a.openNetwork(ctx, s, o, exclude, short, targets[0], nodes)
+}
+
+func (a *app) launchNetwork(ctx context.Context, s *subs.Subscription, o networkOptions, exclude string, short bool, target subs.Profile, nodes []subs.Node) (probe.Session, probe.Result, string, error) {
 	runner, e := a.nativeRunner(s)
 	if e != nil {
 		return nil, probe.Result{}, "", e
@@ -165,12 +174,12 @@ func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networ
 	runner.Routing = o.Routing
 	runner.ExcludeExit = exclude
 	if o.Mode == "tproxy" {
-		return runner.StartXray(ctx, targets[0], nodes, true, a.port, expires)
+		return runner.StartXray(ctx, target, nodes, true, a.port, expires)
 	}
 	if o.Mode != "tun" {
 		return nil, probe.Result{}, "", errAction
 	}
-	return runner.StartTUN(ctx, targets[0], nodes, a.port, expires)
+	return runner.StartTUN(ctx, target, nodes, a.port, expires)
 }
 
 func (a *app) tunPeer(r *http.Request, consent string) (*keenetic.Trial, error) {

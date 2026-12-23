@@ -49,6 +49,7 @@ func (a *app) nativeRunner(s *subs.Subscription) (probe.Runner, error) {
 // Use a dedicated store and a separately named Mihomo process.
 func (a *app) EnableTrial(t *keenetic.Trial) error {
 	a.trial = t
+	a.openNetwork = a.launchNetwork
 	for i := range a.lib.Items {
 		s := &a.lib.Items[i]
 		if (t.Profiles() || s.NativeXray && s.ProviderRules && !s.SplitRU && !t.LocalOnly()) && s.RelayID == "" {

@@ -1,5 +1,5 @@
 #!/opt/bin/sh
-# Only manage the dedicated Beam2PK panel. No proxy or routing changes on boot.
+# Only manage Beam2PK. The panel checks saved VPN state and safety on a new boot.
 umask 077
 export PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/opt/usr/sbin:/bin:/sbin:/usr/bin:/usr/sbin
 base=/opt/etc/beam2pk/lab

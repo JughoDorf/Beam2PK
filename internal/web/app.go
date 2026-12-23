@@ -15,15 +15,18 @@ import (
 	"time"
 )
 
-var Version = "0.20.4-dev"
+var Version = "0.20.5-dev"
 
 type app struct {
+	boot        *bootIdentity
+	openNetwork networkLauncher
 	share       shareController
 	history     []event
 	vpn         *homeVPN
 	trial       *keenetic.Trial
 	trialMu     sync.Mutex
 	cancelTrial context.CancelFunc
+	cancelRetry context.CancelFunc
 	port        int
 	conn        connection
 	start       startFunc
@@ -101,6 +104,7 @@ func (a *app) state() obj {
 	}
 	data := obj{"profileRouting": a.trial.Profiles(), "router": a.trial != nil, "localOnly": a.trial.LocalOnly(), "version": Version, "revision": a.lib.Revision, "library": list, "proxy": a.connectionState()}
 	data["sharing"] = a.trial.Profiles() && !a.trial.LocalOnly()
+	data["bootResume"] = a.boot != nil
 	s := a.lib.Current()
 	if s == nil {
 		return data
@@ -210,6 +214,7 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.Action == "stop" {
+		a.interruptRetry()
 		a.mu.Lock()
 	} else if !a.mu.TryLock() {
 		send(w, 409, obj{"error": "Операция уже выполняется"})

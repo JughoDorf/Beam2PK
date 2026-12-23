@@ -232,7 +232,7 @@ const coverage=(o,ip)=>{
 const scopeText=scope=>scope==='home'?'Все устройства основного Wi-Fi и проводной сети, включая новые. Гостевая сеть останется без изменений.':scope==='selected'?'Отметьте до 32 устройств. Остальные подключения останутся прямыми.':'Только устройство, с которого вы открыли панель по HTTPS.';
 function networkCard(box){
  const p=state.proxy,opt=networkActive(),waiting=!!p.retryAt,starting=operation==='networkStart';
- const line=starting?'Подключение…':waiting?'Напрямую · переподключение':opt?(confirmed()?'VPN включён':'Обновите статус VPN'):'VPN выключен';
+ const line=starting?'Подключение…':p.booting?'Напрямую · автозапуск':waiting?'Напрямую · переподключение':opt?(confirmed()?'VPN включён':'Обновите статус VPN'):'VPN выключен';
  const hint=starting?'Проверяем доступ перед переключением сети.':waiting?(p.message||'Защита вернула прямой доступ.')+' Следующая попытка в '+timeOf(p.retryAt)+'.':opt?
   modeName(opt.mode)+' · '+coverage(opt,p.tunClient)+' · '+modeTitle(opt):'Прямой доступ · выберите режим и устройства перед запуском';
  const control=(opt||waiting)?
@@ -242,6 +242,7 @@ function networkCard(box){
  const profile=selected();
  const footer=opt?'<div class="netInfo"><span title="Время с начала последнего подключения VPN">'+icon('clock',15)+'<b data-vpn-time>'+duration(p.since,state.now)+'</b></span>'+
   '<span>'+icon('shield',16)+'Проверка в '+timeOf(p.guardChecked)+'</span><span class="recovery">'+(opt.reconnect?'Автоповтор включён':'Без повторов')+'</span>'+
+  (opt.autoStart?'<span class="bootStatus">Автозапуск включён</span>':'')+
   button('listDevices',icon('users',16)+'Устройства')+'<a href="#diag">'+icon('activity',16)+'Нагрузка</a></div>':'';
  box.classList.add('network');
  box.innerHTML='<div class="netHead"><div class="grow"><div class="netStatus '+(waiting?'mid':opt&&confirmed()?'good':'muted')+'"><i class="dot"></i>'+line+'</div>'+
@@ -305,6 +306,7 @@ function editNetwork(o){
   '<label>Напрямую<textarea name="direct" rows="2" spellcheck="false" placeholder="example.org">'+lines(route.direct)+'</textarea></label>'+
   '<label>Через VPN<textarea name="vpn" rows="2" spellcheck="false" placeholder="example.net">'+lines(route.vpn)+'</textarea></label></div>'+
   '<label class="deviceOpt"><input name="reconnect" type="checkbox" '+(o.reconnect?'checked':'')+'><span>Автопереподключение<small>При обрыве повторять подключение в этом профиле с паузами до 4 минут. До восстановления интернет пойдёт напрямую. Кнопка «Остановить» отменяет повторы.</small></span></label>'+
+  (state.bootResume?'<label class="deviceOpt"><input name="autoStart" type="checkbox" '+(o.autoStart?'checked':'')+'><span>Восстановить VPN после перезагрузки<small>Только если VPN работал до выключения роутера. Профиль и устройства сохранятся. Пока идёт проверка, интернет работает напрямую.</small></span></label>':'')+
   '<button class="wide primary" type="submit">Продолжить</button></form>');
  modal.classList.add('networkDialog');
  const f=$('#networkForm');
@@ -329,7 +331,7 @@ function editNetwork(o){
   if(direct.length+vpn.length>128)return feedback('Допускается до 128 правил.');
   if(direct.some(x=>vpn.includes(x)))return feedback('Один и тот же адрес указан в обоих списках.');
   if([...direct,...vpn].some(x=>!/^[a-z0-9./-]+$/.test(x)))return feedback('Проверьте правила. Введите домен или IPv4 без схемы и параметров.');
-  confirmNetwork({mode:data.get('mode'),scope,clients,routing:{mode,direct,vpn},reconnect:data.has('reconnect')});
+  confirmNetwork({mode:data.get('mode'),scope,clients,routing:{mode,direct,vpn},reconnect:data.has('reconnect'),autoStart:data.has('autoStart')});
  };
 }
 
@@ -339,6 +341,7 @@ function confirmNetwork(o){
  const title=all?'Подключить весь дом?':selectedOnly?'Подключить выбранные устройства?':'Включить VPN на этом устройстве?';
  const devices=selectedOnly?networkDraft.devices.filter(d=>o.clients.includes(d.mac)).map(d=>'<li>'+esc((d.name||'Устройство')+' · '+d.ip)+'</li>').join(''):'';
  const facts=[['Профиль',selected().name],['Режим',modeName(o.mode)+' · '+coverage(o)],['Маршрутизация',modeTitle(o)],['Повтор при сбое',o.reconnect?'Да':'Нет']];
+ if(state.bootResume)facts.push(['После перезагрузки',o.autoStart?'Восстановить VPN':'Оставить выключенным']);
  show(title,facts.map(([label,value])=>'<div class="fact"><span>'+label+'</span><b>'+esc(value)+'</b></div>').join('')+
   (devices?'<ul class="netConfirmed">'+devices+'</ul>':'')+
   '<p class="copy">'+(all?scopeText('home')+' ':'')+'Локальная сеть останется доступна напрямую. При переключении возможен обрыв. При сбое новые подключения пойдут с IP провайдера.</p>'+

@@ -400,6 +400,7 @@ dialog h2,dialog .copy,#error,.fact b{overflow-wrap:anywhere}
  .netInfo button,.netInfo a{width:100%;font-size:12px;padding:0 7px}
  .netInfo a{justify-content:start;padding-left:0}
  .netInfo span{gap:5px}
+ .netInfo .bootStatus{grid-column:1/-1}
  .netStatus{font-size:12px}
  .netPreview{font-size:14px}
  .networkDialog{padding:17px}
