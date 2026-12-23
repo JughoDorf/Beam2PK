@@ -28,7 +28,9 @@
 
 Для [установщика 0.20.3](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.3) понадобятся работающая Entware, `curl`, `mktemp`, `sha256sum`, доступ к GitHub и 160 МиБ на накопителе помимо резервной копии. На [сайте проекта](https://jughodorf.github.io/beam-site/beam2pk.html#install) можно скопировать команду для одного или обоих ядер.
 
-[Команда с проверкой SHA-256](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.3)
+~~~sh
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/v0.20.3/install.sh; echo "f2131632e761545dbedde342f58567c4f33be8a5c635c507ef82ac4c3a347d6c  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
+~~~
 
 Перед [обновлением](docs/install.md#update) отключите VPN, прокси Beam2PK и автопереподключение. Установщик сделает резервную копию перед заменой. Активная служба панели кратко перезапустится. Выключенная останется выключенной. Если обновление не требуется, перезапуска не будет. Установленные ядра и геобазы сохранятся.
 
