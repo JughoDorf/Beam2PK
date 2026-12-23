@@ -4,6 +4,8 @@
 
 [Сайт Project Beam](https://jughodorf.github.io/beam-site/beam2pk.html) · [Инструкция по установке](docs/install.md) · [Скачать сборку](https://github.com/JughoDorf/Beam2PK/releases) · [Подключить второй роутер](docs/wireguard.md)
 
+В сетевых режимах TUN и TProxy включите **Автопереподключение**, чтобы панель продолжала попытки после длительного обрыва. Пауза между попытками растёт до четырёх минут. Выбранный профиль и устройства сохраняются. После перезапуска панели или роутера включите VPN вручную. [Как работает защита](docs/keenetic-lab.md#при-потере-связи).
+
 > **При аварийном отключении VPN** новые соединения могут пойти напрямую с IP вашего провайдера. Если прямой выход недопустим, не используйте режим для домашней сети.
 
 ![Главная страница Beam2PK на тестовых данных](docs/images/beam2pk.png)
@@ -26,10 +28,10 @@
 
 Основной сценарий работы панели проверялся на Keenetic Hopper KN-3811. Сборки ARM64, ARMv7, MIPS и MIPSLE не гарантируют совместимость с любой моделью. Подписок, ключей и готовых VPN-серверов в поставке нет.
 
-Для [установщика 0.20.3](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.3) понадобятся работающая Entware, `curl`, `mktemp`, `sha256sum`, доступ к GitHub и 160 МиБ на накопителе помимо резервной копии. На [сайте проекта](https://jughodorf.github.io/beam-site/beam2pk.html#install) можно скопировать команду для одного или обоих ядер.
+Для [установщика 0.20.4](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.4) понадобятся работающая Entware, `curl`, `mktemp`, `sha256sum`, доступ к GitHub и 160 МиБ на накопителе помимо резервной копии. На [сайте проекта](https://jughodorf.github.io/beam-site/beam2pk.html#install) можно скопировать команду для одного или обоих ядер.
 
 ~~~sh
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/v0.20.3/install.sh; echo "f2131632e761545dbedde342f58567c4f33be8a5c635c507ef82ac4c3a347d6c  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/v0.20.4/install.sh; echo "e732b8e21e95e667340071893b747fbcdbbefef527430b15dcedccaacf5cb96b  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
 ~~~
 
 Перед [обновлением](docs/install.md#update) отключите VPN, прокси Beam2PK и автопереподключение. Установщик сделает резервную копию перед заменой. Активная служба панели кратко перезапустится. Выключенная останется выключенной. Если обновление не требуется, перезапуска не будет. Установленные ядра и геобазы сохранятся.
