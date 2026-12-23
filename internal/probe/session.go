@@ -68,11 +68,11 @@ func (s *localSession) Check(ctx context.Context) Result {
 	if s.runner.Gateway && !s.mihomo {
 		proxy.Scheme = "socks5"
 	}
-	// A timed trial has only four seconds per check. Reserve time for a
-	// second HTTPS target without doubling simultaneous VPN connections.
+	// Split both trial and watchdog budgets so a slow first target
+	// cannot leave only 2.5 s for the backup during a long session.
 	var firstLimit time.Duration
 	if deadline, ok := ctx.Deadline(); ok && s.runner.Gateway {
-		if left := time.Until(deadline); left > 0 && left < 7*time.Second {
+		if left := time.Until(deadline); left > 0 && left <= 8*time.Second {
 			firstLimit = left / 2
 		}
 	}

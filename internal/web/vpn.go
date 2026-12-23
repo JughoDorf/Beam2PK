@@ -63,6 +63,12 @@ func trialDirectOK(ctx context.Context) bool {
 	return checkWAN(ctx, 1800*time.Millisecond, true, "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
 }
 
+// Long sessions have an eight-second budget. Leave the short trial's
+// four-second deadline intact and still require an authenticated 204.
+func networkDirectOK(ctx context.Context) bool {
+	return checkWAN(ctx, 2500*time.Millisecond, true, "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
+}
+
 // No environment proxy or redirects. A WAN response only verifies the WAN.
 func checkWAN(ctx context.Context, timeout time.Duration, strict204 bool, targets ...string) bool {
 	tr := http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16384}
@@ -203,8 +209,12 @@ func (a *app) checkHome(ctx context.Context, v *homeVPN, manual bool) {
 		a.retryHome(ctx, v)
 		return
 	}
-	if !v.link.Valid() || !v.jobs.Alive() || !canProbe(s) {
+	if !v.jobs.Alive() || !canProbe(s) {
 		a.stop("Истекло время защиты или срок подписки. VPN выключен.")
+		return
+	}
+	if !v.link.Valid() {
+		a.suspend(v, keenetic.ErrExpired.Error())
 		return
 	}
 	core, ok := a.conn.core.(probe.GatewaySession)
@@ -223,7 +233,11 @@ func (a *app) checkHome(ctx context.Context, v *homeVPN, manual bool) {
 	}
 	measurement, ok := healthyPaths(ctx, core, v.direct)
 	if !ok {
-		a.suspend(v, "Проверка интернета или VPN не прошла. Восстановлен прямой маршрут.")
+		reason := "Не подтверждён ответ HTTPS через VPN. Восстановлен прямой маршрут."
+		if measurement.Accessible() && !measurement.ViaRelay && core.Alive() {
+			reason = "Не подтверждён прямой доступ в интернет. VPN отключён."
+		}
+		a.suspend(v, reason)
 		return
 	}
 	if ctx.Err() != nil || !core.Alive() {
@@ -234,7 +248,11 @@ func (a *app) checkHome(ctx context.Context, v *homeVPN, manual bool) {
 		// If only the firewall hooks were lost, discard this session. A
 		// retry still requires verified cleanup and a fresh preflight.
 		if errors.Is(err, keenetic.ErrHooks) && v.network != nil {
-			a.suspend(v, "Пропали временные правила VPN. Восстановлен прямой маршрут.")
+			a.suspend(v, keenetic.ErrHooks.Error()+" Восстановлен прямой маршрут.")
+			return
+		}
+		if errors.Is(err, keenetic.ErrExpired) && v.network != nil {
+			a.suspend(v, keenetic.ErrExpired.Error())
 			return
 		}
 		if errors.Is(err, keenetic.ErrCheck) {
@@ -257,7 +275,7 @@ func (a *app) checkHome(ctx context.Context, v *homeVPN, manual bool) {
 }
 
 func (a *app) coreFailure(v *homeVPN) {
-	if v.restarted || !v.link.Valid() {
+	if v.network == nil && (v.restarted || !v.link.Valid()) {
 		a.stop("Ядро не восстановилось. Трафик идёт напрямую.")
 		return
 	}
@@ -269,7 +287,10 @@ func (a *app) suspend(v *homeVPN, reason string) {
 	if a.vpn != v || v.link == nil {
 		return
 	}
-	if v.tunClient.IsValid() && v.network == nil || !v.reconnect || !v.jobs.Alive() || !v.link.Valid() || !canProbe(a.lib.Current()) || v.failures >= 5 {
+	// Only an explicitly configured network may start a fresh session
+	// after lease expiry. The old link is never renewed or reused.
+	if !v.reconnect || !v.jobs.Alive() || !canProbe(a.lib.Current()) ||
+		v.network == nil && (v.tunClient.IsValid() || !v.link.Valid() || v.failures >= 5) {
 		a.stop(reason)
 		return
 	}
@@ -287,7 +308,11 @@ func (a *app) suspend(v *homeVPN, reason string) {
 	a.conn = connection{message: reason}
 	a.live = nil
 	v.stable = 0
-	v.retryAt = time.Now().Add(10 * time.Second)
+	delay := 10 * time.Second
+	if v.network != nil && v.failures > 0 {
+		delay = retryDelay(v.failures)
+	}
+	v.retryAt = time.Now().Add(delay)
 	a.saveHomeEvent(reason)
 }
 
@@ -298,11 +323,12 @@ func retryDelay(failures int) time.Duration {
 // While waiting, no rules or core are left running. Retry only from the
 // existing cron callback and never promote an unverified profile.
 func (a *app) retryHome(parent context.Context, v *homeVPN) {
-	if a.vpn != v || v.link != nil {
+	if a.vpn != v || v.link != nil || parent.Err() != nil {
 		return
 	}
 	s := a.lib.Current()
-	if v.tunClient.IsValid() && v.network == nil || !v.jobs.Alive() || !canProbe(s) || !v.reconnect {
+	if a.closing || v.tunClient.IsValid() && v.network == nil || !v.jobs.Alive() || !canProbe(s) || !v.reconnect ||
+		v.network != nil && (!v.network.Reconnect || v.subscription != s.ID || v.profile != s.Selected) {
 		a.stop("Автоподключение остановлено. Трафик идёт напрямую.")
 		return
 	}
@@ -321,6 +347,7 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 		return
 	}
 	v.failures++
+	previousAccess, previousNotice := s.Access, s.Notice
 	a.vpn = nil
 	var changed bool
 	var e error
@@ -329,7 +356,9 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 	} else {
 		changed, _, e = a.startHome(ctx, s, command{Action: "homeStart", ID: s.Selected, Text: "br0-home"}, v)
 	}
-	if changed && (s.Revoked || !canProbe(s) || s.Access == "unknown") {
+	// Repeated identical transport failures must not rewrite flash on
+	// every attempt. Always persist revocation or expiry.
+	if changed && (!canProbe(s) || s.Access == "unknown" && (previousAccess != s.Access || previousNotice != s.Notice)) {
 		a.lib.Revision = subs.ID()
 		if a.lib.Save(a.dir) != nil {
 			e = errDisk
@@ -345,7 +374,9 @@ func (a *app) retryHome(parent context.Context, v *homeVPN) {
 		}
 		a.vpn = v
 	}
-	if v.failures >= 5 || !v.jobs.Alive() || !canProbe(s) || errors.Is(e, errDisk) || errors.Is(e, keenetic.ErrConflict) || errors.Is(e, keenetic.ErrCleanup) || errors.Is(e, probe.ErrGatewayPort) {
+	if v.network == nil && v.failures >= 5 || !v.jobs.Alive() || !canProbe(s) ||
+		errors.Is(e, errDisk) || errors.Is(e, errAction) || errors.Is(e, probe.ErrProfile) || errors.Is(e, subs.ErrExpired) ||
+		errors.Is(e, keenetic.ErrConflict) || errors.Is(e, keenetic.ErrCleanup) || errors.Is(e, probe.ErrGatewayPort) {
 		a.stop("Переподключение остановлено. Проверьте профиль и состояние сети.")
 		return
 	}

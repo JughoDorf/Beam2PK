@@ -10,10 +10,10 @@ import (
 )
 
 // Both kernel gates expire without userspace intervention. No expiry can
-// reactivate a stale tunnel; a new explicit start is required.
+// reactivate a stale tunnel. A fresh, verified session is required.
 const LeaseTime = 32 * time.Second
 
-var ErrExpired = errors.New("Защитный таймер истёк. Запустите VPN заново.")
+var ErrExpired = errors.New("Защитный таймер истёк. Восстановлен прямой маршрут.")
 
 type Forward struct {
 	t        *Trial
@@ -81,8 +81,11 @@ func (f *Forward) extend(initial bool) error {
 		}
 		return f.renewSets(initial, t.sampleAddr())
 	}
-	if t.policy != nil && (!t.bound() || !t.hooksPresent()) {
+	if t.policy != nil && !t.bound() {
 		return ErrConflict
+	}
+	if t.policy != nil && !t.verifyHooks() {
+		return ErrHooks
 	}
 	if t.policy == nil && t.client.IsValid() {
 		return ErrConflict

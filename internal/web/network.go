@@ -113,7 +113,7 @@ func (a *app) networkStart(r *http.Request, s *subs.Subscription, c command) (bo
 	if e != nil {
 		return false, "", e
 	}
-	v := &homeVPN{direct: trialDirectOK, network: o, reconnect: o.Reconnect, tunClient: ip, profile: s.Selected, subscription: s.ID}
+	v := &homeVPN{direct: networkDirectOK, network: o, reconnect: o.Reconnect, tunClient: ip, profile: s.Selected, subscription: s.ID}
 	v.capture = func(parent context.Context) (forwarding, error) { return scoped.NetworkForward(parent) }
 	changed, drop, e := a.connectNetwork(ctx, s, v, true)
 	if e == nil && a.vpn == v && a.storeOptions(*o) != nil {

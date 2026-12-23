@@ -304,7 +304,7 @@ function editNetwork(o){
   '<p id="routeHint"></p><div id="customRules" hidden><p>До 128 правил. По одному домену в ASCII или Punycode, IPv4 или сети CIDR на строку.</p>'+
   '<label>Напрямую<textarea name="direct" rows="2" spellcheck="false" placeholder="example.org">'+lines(route.direct)+'</textarea></label>'+
   '<label>Через VPN<textarea name="vpn" rows="2" spellcheck="false" placeholder="example.net">'+lines(route.vpn)+'</textarea></label></div>'+
-  '<label class="deviceOpt"><input name="reconnect" type="checkbox" '+(o.reconnect?'checked':'')+'><span>Автопереподключение<small>При сбое искать рабочий выход в этом профиле. До восстановления интернет пойдёт напрямую.</small></span></label>'+
+  '<label class="deviceOpt"><input name="reconnect" type="checkbox" '+(o.reconnect?'checked':'')+'><span>Автопереподключение<small>При обрыве повторять подключение в этом профиле с паузами до 4 минут. До восстановления интернет пойдёт напрямую. Кнопка «Остановить» отменяет повторы.</small></span></label>'+
   '<button class="wide primary" type="submit">Продолжить</button></form>');
  modal.classList.add('networkDialog');
  const f=$('#networkForm');

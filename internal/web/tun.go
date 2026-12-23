@@ -144,6 +144,9 @@ func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networ
 		return nil, probe.Result{}, "", probe.ErrProfile
 	}
 	nodes, e := a.verifiedNodes(ctx, s, targets...)
+	if ctx.Err() == nil && (e != nil || nodes == nil && s.Notice == profilesChanged) {
+		return nil, probe.Result{}, "", probe.ErrProfile
+	}
 	if e != nil || nodes == nil || !canProbe(s) {
 		return nil, probe.Result{}, "", errors.New("Не удалось подтвердить подписку. Проверьте доступ и обновите список профилей.")
 	}

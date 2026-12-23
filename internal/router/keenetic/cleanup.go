@@ -19,11 +19,22 @@ func (rulesBusy) Unwrap() error { return ErrConflict }
 
 var errRulesBusy error = rulesBusy{}
 
-// Only the empty skeleton observed after a failed teardown is recoverable.
-// Never infer ownership of a nonempty chain, a route, or a live lease.
+// A partially removed TUN chain must be detached, its lease empty and
+// every remaining rule an exact, ordered subset of our own plan.
 type emptyRules struct {
 	chain, wg, gate, lease bool
 	bridgeJump             string
+	fragments              [len(bypassDestinations) + 2]bool
+}
+
+func fragment(i int) (saved, args string) {
+	if i < len(bypassDestinations) {
+		args = "-d " + bypassDestinations[i] + " -j RETURN"
+		return args, args
+	}
+	proto := [...]string{"tcp", "udp"}[i-len(bypassDestinations)]
+	prefix := "-p " + proto + " -m set --match-set " + lease + " src -j MARK "
+	return prefix + "--set-xmark " + mark + "/0xffffffff", prefix + "--set-mark " + mark
 }
 
 func (t *Trial) emptySet(name string, refs int) bool {
@@ -89,7 +100,31 @@ func (t *Trial) inspectEmpty() (emptyRules, bool) {
 	const savedJump = "-A PREROUTING -s " + shareCIDR + " -i " + shareDev +
 		" -m set --match-set " + gate + " src -j " + chain
 	const matchGate = " -m set --match-set " + gate + " src -j " + chain
+	const prefix = "-A " + chain + " "
+	next, leaseRefs := 0, 0
+	expected := "-N " + chain
 	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			if !s.chain || !s.lease {
+				return s, false
+			}
+			for ; next < len(s.fragments); next++ {
+				saved, _ := fragment(next)
+				if line == prefix+saved {
+					break
+				}
+			}
+			if next == len(s.fragments) {
+				return s, false
+			}
+			if next >= len(bypassDestinations) {
+				leaseRefs++
+			}
+			s.fragments[next] = true
+			expected += "\n" + line
+			next++
+			continue
+		}
 		switch line {
 		case "-N " + chain:
 			if s.chain {
@@ -118,10 +153,21 @@ func (t *Trial) inspectEmpty() (emptyRules, bool) {
 			}
 		}
 	}
+	if next > 0 && (leaseRefs == 0 || s.wg || s.bridgeJump != "") {
+		return s, false
+	}
 	if s.chain {
 		list, e := t.run("iptables -t mangle -S " + chain)
-		if e != nil || list != "-N "+chain {
+		if e != nil || list != expected {
 			return s, false
+		}
+		for i, present := range s.fragments {
+			if present {
+				_, args := fragment(i)
+				if _, e := t.run("iptables -t mangle -C " + chain + " " + args); e != nil {
+					return s, false
+				}
+			}
 		}
 	}
 	refs := 0
@@ -134,7 +180,7 @@ func (t *Trial) inspectEmpty() (emptyRules, bool) {
 		}
 		refs++
 	}
-	return s, (!s.lease || t.emptySet(lease, 0)) && (!s.gate || t.emptySet(gate, refs))
+	return s, (!s.lease || t.emptySet(lease, leaseRefs)) && (!s.gate || t.emptySet(gate, refs))
 }
 
 func (s emptyRules) jumps() []string {
@@ -165,6 +211,14 @@ func (t *Trial) removeEmptyRules() bool {
 		}
 	}
 	if s.chain {
+		for i, present := range s.fragments {
+			if present {
+				_, args := fragment(i)
+				if t.undo("iptables -t mangle -D "+chain+" "+args) != nil {
+					return false
+				}
+			}
+		}
 		if _, err := t.run("iptables -t mangle -X " + chain); err != nil {
 			return false
 		}

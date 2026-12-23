@@ -56,8 +56,10 @@ func (a *app) active() bool {
 	if a.conn.core == nil {
 		return false
 	}
-	if a.vpn != nil && (a.vpn.link == nil || !a.vpn.link.Valid() || !a.vpn.jobs.Alive()) {
+	if a.vpn != nil && a.vpn.link == nil {
 		a.stop("Защита остановлена. VPN отключён.")
+	} else if a.vpn != nil && !a.vpn.link.Valid() {
+		a.suspend(a.vpn, keenetic.ErrExpired.Error())
 	} else if a.conn.expires > 0 && time.Now().Unix() >= a.conn.expires {
 		a.stop("Срок подписки истёк. Прокси остановлен.")
 	} else if !a.conn.core.Alive() {

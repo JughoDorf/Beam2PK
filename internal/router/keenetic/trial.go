@@ -131,6 +131,13 @@ func execute(line string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	b, err := exec.CommandContext(ctx, "/opt/sbin/"+argv[0], argv[1:]...).Output()
+	// Old Entware iptables fails immediately when the firmware is updating
+	// the firewall. Only this error guarantees the operation never ran.
+	// Keep both calls inside the original deadline, including the lock wait.
+	var exit *exec.ExitError
+	if argv[0] == "iptables" && errors.As(err, &exit) && strings.Contains(string(exit.Stderr), "xtables lock") && ctx.Err() == nil {
+		b, err = exec.CommandContext(ctx, "/opt/sbin/iptables", append([]string{"-w"}, argv[1:]...)...).Output()
+	}
 	if err != nil {
 		return "", fmt.Errorf("Не выполнена проверка или операция %s %s.", argv[0], argv[1])
 	}
@@ -190,6 +197,8 @@ func (t *Trial) available(starting bool) error {
 
 type stage struct{ add, undo string }
 
+var bypassDestinations = [...]string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"}
+
 func (t *Trial) plan() []stage {
 	var ops []stage
 	add := func(create, remove string) { ops = append(ops, stage{create, remove}) }
@@ -206,7 +215,7 @@ func (t *Trial) plan() []stage {
 	add(m+"-N "+chain, m+"-X "+chain)
 	appendRule := func(rule string) { add(m+"-A "+chain+" "+rule, m+"-D "+chain+" "+rule) }
 	appendRule("-m addrtype --dst-type LOCAL -j RETURN")
-	for _, dst := range []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"} {
+	for _, dst := range bypassDestinations {
 		appendRule("-d " + dst + " -j RETURN")
 	}
 	if t.ruFile != "" {

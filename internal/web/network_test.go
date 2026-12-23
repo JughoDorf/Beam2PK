@@ -3,6 +3,7 @@ package web
 import (
 	"beam2pk/internal/probe"
 	"beam2pk/internal/router/keenetic"
+	"beam2pk/internal/subs"
 	"context"
 	"net/netip"
 	"testing"
@@ -12,6 +13,105 @@ import (
 type missingHooks struct {
 	fakeForward
 	cleanup error
+}
+
+type expiredForward struct{ fakeForward }
+
+func (f *expiredForward) Valid() bool { return false }
+
+func TestLongNetworkSession(t *testing.T) {
+	for _, end := range []string{"stop", "denied", "changed", "profile", "scheduler", "expired", "core"} {
+		t.Run(end, func(t *testing.T) {
+			a := autoFixture(t)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.trial = &keenetic.Trial{}
+			a.trial.UseProfiles()
+			s := a.lib.Current()
+			s.Kind, s.Format, s.NativeXray, s.ProviderRules = "url", "Xray JSON", true, true
+			jobs, link := &fakeJobs{}, &expiredForward{}
+			ctx := context.Background()
+			v := &homeVPN{jobs: jobs, link: link, subscription: s.ID, profile: s.Selected, reconnect: true,
+				network: &networkOptions{Mode: "tun", Scope: "home", Routing: probe.RouteOptions{Mode: "ru"}, Reconnect: true},
+				direct:  func(context.Context) bool { return true },
+				capture: func(context.Context) (forwarding, error) { t.Fatal("unverified session"); return nil, nil }}
+			core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+			a.conn = connection{core: core}
+			a.vpn = v
+			if end == "expired" {
+				a.checkHome(ctx, v, false)
+			} else {
+				a.connectionState()
+			}
+			if !link.closed || link.count != 0 || core.Alive() || a.vpn != v || v.link != nil || v.retryAt.IsZero() {
+				t.Fatal("expired link retained or no retry")
+			}
+			calls := 0
+			a.fetch = func(context.Context, subs.Source) (subs.Subscription, error) {
+				calls++
+				if calls > 8 && end == "denied" {
+					return subs.Subscription{}, subs.ErrDenied
+				}
+				if calls > 8 && end == "changed" {
+					return subs.Subscription{}, nil
+				}
+				return subs.Subscription{}, subs.ErrNetwork
+			}
+			for i := 1; i <= 8; i++ {
+				v.retryAt = time.Time{}
+				a.checkHome(ctx, v, false)
+				left := time.Until(v.retryAt)
+				if calls != i || a.vpn != v || jobs.closed || v.link != nil || a.conn.core != nil || left < retryDelay(i)-2*time.Second || left > 4*time.Minute {
+					t.Fatal("retry", i, calls, left, a.conn.message)
+				}
+				a.checkHome(ctx, v, false)
+				if calls != i {
+					t.Fatal("busy retry")
+				}
+			}
+			v.retryAt = time.Time{}
+			switch end {
+			case "stop":
+				a.stop("")
+			case "profile":
+				s.Selected = "changed"
+			case "scheduler":
+				jobs.Close()
+			case "expired", "core":
+				// A fresh preflight has succeeded. Exercise the real activation
+				// and watchdog over a day's worth of successful 15 s ticks.
+				a.vpn = nil
+				s.Access, s.Notice = "", ""
+				newLink := &fakeForward{}
+				v.capture = func(context.Context) (forwarding, error) { return newLink, nil }
+				newCore := &fakeGateway{make(chan struct{}), true, "PROXY"}
+				a.conn = connection{core: newCore}
+				if _, _, err := a.activateGateway(ctx, s, newCore, v, false, true); err != nil {
+					t.Fatal(err)
+				}
+				if end == "core" {
+					v.restarted = true
+					newCore.Stop()
+					a.checkHome(ctx, v, false)
+					if a.vpn != v || v.link != nil || !newLink.closed || time.Until(v.retryAt) < 3*time.Minute {
+						t.Fatal("repeated crash without backoff")
+					}
+				} else {
+					for range 5760 {
+						a.checkHome(ctx, v, false)
+					}
+					if newLink.count != 5760 || v.failures != 0 || !a.active() || a.vpn != v {
+						t.Fatal("renewals", newLink.count)
+					}
+				}
+				a.stop("")
+			}
+			a.checkHome(ctx, v, false)
+			if a.vpn != nil || !jobs.closed || a.conn.core != nil || (end == "denied" && !s.Revoked) {
+				t.Fatal("unsafe restart", end)
+			}
+		})
+	}
 }
 
 func (l *missingHooks) Renew() error { return keenetic.ErrHooks }

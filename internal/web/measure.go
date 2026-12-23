@@ -205,6 +205,8 @@ func (a *app) measureVerified(ctx context.Context, s *subs.Subscription, profile
 	return s.Kind == "url", "", nil
 }
 
+const profilesChanged = "Провайдер изменил профили. Обновите подписку и повторите проверку."
+
 // A nil list without an error means that the new refusal must be persisted.
 func (a *app) verifiedNodes(ctx context.Context, s *subs.Subscription, targets ...subs.Profile) ([]subs.Node, error) {
 	return a.verifyProvider(ctx, s, nil, targets...)
@@ -241,7 +243,7 @@ func (a *app) verifyProvider(ctx context.Context, s *subs.Subscription, rotation
 				*rotation = fresh
 				return fresh.Nodes, nil
 			}
-			failure(s, errors.New("Провайдер изменил профили. Обновите подписку и повторите проверку."))
+			failure(s, errors.New(profilesChanged))
 			return nil, nil
 		}
 		s.Checked = time.Now().Unix()

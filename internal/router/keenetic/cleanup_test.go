@@ -11,6 +11,82 @@ import (
 // Output order and set metadata from the KN-3811 after a partial stop.
 const savedIngress = "-A PREROUTING -s 10.214.84.2/32 -i b2wg0 -m set --match-set b2pk_trial_gate src -j B2PK_TRIAL"
 
+func TestDetachedTUNFragments(t *testing.T) {
+	const listing = "iptables -t mangle -S"
+	const dst = "B2PK_TRIAL -d 10.0.0.0/8 -j RETURN"
+	const udp = "B2PK_TRIAL -p udp -m set --match-set b2pk_trial_live src -j MARK "
+	const markRule = udp + "--set-mark 0x4250"
+	const saved = "-N B2PK_TRIAL\n-A " + dst + "\n-A " + udp + "--set-xmark 0x4250/0xffffffff"
+	const del = "iptables -t mangle -D "
+	for _, scenario := range []string{"recover", "ingress", "foreign", "duplicate", "changed", "active", "extra reference", "missing rule", "conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			state := residualState()
+			state["ipset list -n"] = lease
+			state["ipset list "+lease] = "References: 1"
+			state[listing], state[listing+" "+chain] = saved, saved
+			state["iptables -t mangle -C "+dst] = ""
+			state["iptables -t mangle -C "+markRule] = ""
+			switch scenario {
+			case "ingress":
+				state["ipset list -n"] += "\n" + gate
+				state[listing] += "\n" + savedIngress
+			case "foreign", "duplicate":
+				extra := "\n-A " + dst
+				if scenario == "foreign" {
+					extra = "\n-A B2PK_TRIAL -j DROP"
+				}
+				state[listing] += extra
+				state[listing+" "+chain] += extra
+			case "active":
+				state["ipset save "+lease] += "\nadd " + lease + " 192.168.9.0/24 timeout 1"
+			case "extra reference":
+				state["ipset list "+lease] = "References: 2"
+			case "conflict":
+				state["ip -4 rule show"] += "\n218: from all lookup 218"
+			}
+			var removed []string
+			reads := 0
+			tr := Trial{scope: "192.168.9.0/24", sharing: true}
+			tr.run = func(cmd string) (string, error) {
+				if scenario == "missing rule" && cmd == "iptables -t mangle -C "+markRule {
+					return "", ErrConflict
+				}
+				if cmd == listing+" "+chain {
+					reads++
+					if scenario == "changed" && reads == 2 {
+						return saved + "\n-A B2PK_TRIAL -j DROP", nil
+					}
+				}
+				if out, ok := state[cmd]; ok {
+					return out, nil
+				}
+				removed = append(removed, cmd)
+				switch cmd {
+				case del + markRule:
+					state["ipset list "+lease] = "References: 0"
+				case "iptables -t mangle -X " + chain:
+					state[listing] = ""
+				case "ipset destroy " + lease:
+					state["ipset list -n"] = ""
+				}
+				return "", nil
+			}
+			if tr.conflicts() == nil || len(removed) != 0 {
+				t.Fatal("read-only check")
+			}
+			err := tr.checkRules(true)
+			if scenario == "recover" {
+				want := []string{del + dst, del + markRule, "iptables -t mangle -X " + chain, "ipset destroy " + lease}
+				if err != nil || tr.conflicts() != nil || !slices.Equal(removed, want) {
+					t.Fatal(err, removed)
+				}
+			} else if !errors.Is(err, ErrConflict) || len(removed) != 0 {
+				t.Fatal(err, removed)
+			}
+		})
+	}
+}
+
 func residualState() map[string]string {
 	return map[string]string{
 		"iptables -t mangle -S":                     "-P PREROUTING ACCEPT\n-N B2PK_TRIAL\n" + savedIngress,

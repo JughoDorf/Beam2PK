@@ -100,6 +100,28 @@ func TestTUNNoReturn(t *testing.T) {
 	}
 }
 
+func TestHookVerificationRetriesReadOnly(t *testing.T) {
+	for _, transient := range []bool{false, true} {
+		reads := 0
+		tr := Trial{scope: "192.168.9.0/24", policy: &networkPolicy{mode: "tun", scope: "home"}}
+		tr.run = func(cmd string) (string, error) {
+			if !strings.Contains(cmd, " -C ") {
+				t.Fatal("mutation", cmd)
+			}
+			if strings.Contains(cmd, " -C FORWARD ") {
+				reads++
+				if reads == 1 || !transient {
+					return "", ErrConflict
+				}
+			}
+			return "", nil
+		}
+		if tr.verifyHooks() != transient || reads < 2 {
+			t.Fatal("unexpected retry", transient, reads)
+		}
+	}
+}
+
 func TestTUNMissingCounters(t *testing.T) {
 	reads := 0
 	tr := Trial{tunMAC: "02:00:00:00:00:21", run: func(cmd string) (string, error) {

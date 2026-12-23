@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"beam2pk/internal/probe"
 )
@@ -94,10 +95,21 @@ func (t *Trial) checkTUNPath() error {
 	if e != nil || !strings.Contains(route, "dev "+probe.TUNName+" ") {
 		return ErrConflict
 	}
-	if !t.hooksPresent() || (t.shareTUN() && !wgTUNPath(t.run)) {
+	if !t.verifyHooks() {
 		return ErrHooks
 	}
 	return nil
+}
+
+// A firmware refresh can briefly make a read fail. Never reinstall rules
+// or extend the lease on that basis. Require a complete successful pass.
+func (t *Trial) verifyHooks() bool {
+	check := func() bool { return t.hooksPresent() && (!t.shareTUN() || wgTUNPath(t.run)) }
+	if check() {
+		return true
+	}
+	time.Sleep(150 * time.Millisecond)
+	return check()
 }
 
 func (t *Trial) hooksPresent() bool {
