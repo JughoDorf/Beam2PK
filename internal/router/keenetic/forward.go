@@ -14,6 +14,7 @@ import (
 const LeaseTime = 32 * time.Second
 
 var ErrExpired = errors.New("Защитный таймер истёк. Восстановлен прямой маршрут.")
+var ErrLeaseWrite = errors.New("Не удалось обновить таймер перехвата ipset.")
 
 type Forward struct {
 	t        *Trial
@@ -142,11 +143,14 @@ func (f *Forward) renewSets(initial bool, member netip.Addr) error {
 			return ErrExpired
 		}
 		if _, err := t.run("ipset -exist add " + name + " " + t.source() + " timeout " + strconv.Itoa(int(LeaseTime/time.Second))); err != nil {
-			return err
+			return ErrLeaseWrite
 		}
 		if t.shareTUN() {
+			if !initial && !f.Valid() {
+				return ErrExpired
+			}
 			if _, err := t.run("ipset -exist add " + name + " " + shareCIDR + " timeout " + strconv.Itoa(int(LeaseTime/time.Second))); err != nil {
-				return err
+				return ErrLeaseWrite
 			}
 		}
 	}

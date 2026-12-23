@@ -267,18 +267,29 @@ func (a *app) checkHome(ctx context.Context, v *homeVPN, manual bool) {
 		return
 	}
 	if err := v.link.Renew(); err != nil {
-		// If only the firewall hooks were lost, discard this session. A
-		// retry still requires verified cleanup and a fresh preflight.
-		if errors.Is(err, keenetic.ErrHooks) && v.network != nil {
-			a.suspend(v, keenetic.ErrHooks.Error()+" Восстановлен прямой маршрут.")
-			return
-		}
-		if errors.Is(err, keenetic.ErrExpired) && v.network != nil {
-			a.suspend(v, keenetic.ErrExpired.Error())
-			return
-		}
 		if errors.Is(err, keenetic.ErrCheck) {
 			a.suspend(v, "Нет подтверждения обратного трафика TUN. Восстановлен прямой маршрут.")
+			return
+		}
+		// A failed lease refresh always tears down the old session. Only
+		// verified cleanup permits a fresh preflight. A conflict during
+		// that new preflight is terminal (see retryHome).
+		if v.network != nil {
+			reason := "Не удалось продлить защиту. Восстановлен прямой маршрут."
+			switch {
+			case errors.Is(err, keenetic.ErrCleanup):
+				a.stop(keenetic.ErrCleanup.Error())
+				return
+			case errors.Is(err, keenetic.ErrHooks):
+				reason = keenetic.ErrHooks.Error() + " Восстановлен прямой маршрут."
+			case errors.Is(err, keenetic.ErrExpired):
+				reason = keenetic.ErrExpired.Error()
+			case errors.Is(err, keenetic.ErrLeaseWrite):
+				reason = keenetic.ErrLeaseWrite.Error() + " Восстановлен прямой маршрут."
+			case errors.Is(err, keenetic.ErrConflict):
+				reason = "Не подтверждены интерфейс, службы или маршрут VPN. Восстановлен прямой маршрут."
+			}
+			a.suspend(v, reason)
 			return
 		}
 		a.stop("Не удалось продлить защиту. VPN отключён.")

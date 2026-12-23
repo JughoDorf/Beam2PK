@@ -295,3 +295,37 @@ func TestRefuseToArmWithoutLiveProtection(t *testing.T) {
 	}
 	a.stop("")
 }
+
+type failedRenewal struct {
+	fakeForward
+	reason error
+}
+
+func (f *failedRenewal) Renew() error { return f.reason }
+
+func TestRenewFailureRequiresCleanReconnect(t *testing.T) {
+	for _, cause := range []error{keenetic.ErrConflict, keenetic.ErrLeaseWrite, errors.New("interrupted"), keenetic.ErrCleanup} {
+		a := savedVPN(t, "tun", "home", true)
+		v := a.vpn
+		link := &failedRenewal{reason: cause}
+		v.link = link
+		v.direct = func(context.Context) bool { return true }
+		core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+		a.conn = connection{core: core}
+		a.checkHome(context.Background(), v, false)
+		if !link.closed || core.Alive() || a.active() {
+			t.Fatal("failed lease retained")
+		}
+		if _, err := os.Stat(a.bootPath()); !os.IsNotExist(err) {
+			t.Fatal("inactive session armed")
+		}
+		if cause == keenetic.ErrCleanup {
+			if a.vpn != nil || v.jobs.Alive() {
+				t.Fatal("unsafe retry")
+			}
+		} else if a.vpn != v || v.link != nil || v.retryAt.IsZero() || !v.jobs.Alive() {
+			t.Fatal("reconnect lost", cause)
+		}
+		a.stop("")
+	}
+}
