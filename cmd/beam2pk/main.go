@@ -1,6 +1,7 @@
 package main
 
 import (
+	"beam2pk/internal/engineinstall"
 	"beam2pk/internal/probe"
 	"beam2pk/internal/router/keenetic"
 	"beam2pk/internal/watchdog"
@@ -47,7 +48,24 @@ func main() {
 	off := flag.Bool("vpn-off", false, "Stop the home VPN using the local panel")
 	firewall := flag.Bool("share-firewall", false, "Restore the dedicated WireGuard firewall on an NDM event")
 	down := flag.Bool("share-down", false, "Remove the dedicated WireGuard interface after revoking the peer")
+	var engine string
+	flag.Func("prepare-engine", "Installer only: --prepare-engine=xray or --prepare-engine=mihomo", func(name string) error {
+		if name != "xray" && name != "mihomo" {
+			return errors.New("нужно выбрать xray или mihomo")
+		}
+		engine = name
+		return nil
+	})
 	flag.Parse()
+	if engine != "" {
+		if len(os.Args) != 2 || flag.NArg() != 0 {
+			log.Fatal("Используйте установщик Beam2PK")
+		}
+		if err := engineinstall.Prepare(engine); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *firewall || *down {
 		if (*firewall && *down) || keenetic.ShareFirewall(*dir, *down) != nil {
 			os.Exit(1)

@@ -3,6 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 dest=${1:-bin/release}
+[[ $# -le 1 || $# == 3 ]]
 expected=(
   beam2pk start-local.sh start-lab.sh setup-home.sh S99beam2pk
   keenetic-lab.md install.md README.md wireguard.md beam2pk-share.sh
@@ -10,12 +11,24 @@ expected=(
 )
 (cd "$dest" && sha256sum -c checksums.txt)
 bash -n "$dest/install.sh"
+if [[ $# == 3 ]]; then
+  # Exercise only the pin lookup, never the main router installation.
+  source <(sed -n '/^pinned_release(){/,/^}/p' "$dest/install.sh")
+  arch=unsupported
+  pinned_release
+  [[ $pinned_repo == "$2" && $pinned_tag == "$3" && -z $pinned_sha ]]
+fi
 for arch in arm64 mipsle mips arm; do
   stem=beam2pk-linux-$arch
   binary=$dest/$stem
   archive=$binary.tar.gz
+  if [[ $# == 3 ]]; then
+    pinned_release
+    actual_sum=$(sha256sum "$archive")
+    [[ $pinned_repo == "$2" && $pinned_tag == "$3" && $pinned_sha == "${actual_sum%% *}" ]]
+  fi
   for file in "$stem" "$stem.tar.gz" install.sh; do
-    awk -v file="$file" '$2==file && NF==2 {n++} END{exit n!=1}' "$dest/checksums.txt"
+    awk -v file="$file" 'NF==2 && ($2==file || $2=="*"file) {n++} END{exit n!=1}' "$dest/checksums.txt"
   done
   info=$(go version -m "$binary")
   grep -Fq 'GOOS=linux' <<<"$info"

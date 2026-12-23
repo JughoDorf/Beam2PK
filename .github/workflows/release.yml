@@ -74,19 +74,25 @@ jobs:
               keenetic-lab.md install.md README.md wireguard.md beam2pk-share.sh LICENSE THIRD_PARTY_NOTICES.md \
               rules/ru.mrs rules/category-ru.mrs rules/ru-lan.txt
           done
+          bash deployment/keenetic/pin-installer.sh dist "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
           (cd dist
             printf '# Beam2PK %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > checksums.txt
             sha256sum beam2pk-linux-* install.sh >>checksums.txt
           )
-          bash tests/install-release.sh dist
-      - name: Publish standalone preview for manual installation
+          bash tests/install-release.sh dist "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+      - name: Publish standalone preview with a verified SSH command
         if: startsWith(github.ref, 'refs/tags/preview-')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          installer_hash=$(sha256sum dist/install.sh)
+          sed -e "s|@TAG@|$GITHUB_REF_NAME|g" -e "s|@REPO@|$GITHUB_REPOSITORY|g" \
+            -e "s|@HASH@|${installer_hash%% *}|g" docs/preview.md > "$RUNNER_TEMP/preview.md"
+          grep '^[(]set -e;' "$RUNNER_TEMP/preview.md" | sh -n
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
             --title "Beam2PK ${GITHUB_REF_NAME#preview-} · Предварительная сборка" \
-            --notes-file docs/preview.md dist/install.sh dist/checksums.txt dist/*.tar.gz dist/beam2pk-linux-{arm64,mipsle,mips,arm} dist/LICENSE dist/THIRD_PARTY_NOTICES.md
+            --notes-file "$RUNNER_TEMP/preview.md" dist/install.sh dist/checksums.txt dist/*.tar.gz dist/beam2pk-linux-{arm64,mipsle,mips,arm} dist/LICENSE dist/THIRD_PARTY_NOTICES.md
       - name: Sign release checksums with Ed25519
         if: startsWith(github.ref, 'refs/tags/v')
         env:

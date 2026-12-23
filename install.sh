@@ -9,6 +9,14 @@ export HOME=/opt/root TMPDIR=/tmp
 base=/opt/etc/beam2pk/lab
 svc=/opt/etc/init.d/S99beam2pk
 die(){ printf '%s\n' "$*" >&2; exit 1; }
+# Filled by the release build, after hashing the four archives. A source
+# checkout cannot silently choose a mutable "latest" for --quick.
+pinned_release(){
+ pinned_tag=''
+ pinned_repo=''
+ pinned_sha=''
+ # RELEASE_PINS
+}
 read_home_port(){
  home_port=8088
  port_file=$base/data/home-port
@@ -53,13 +61,14 @@ backup(){
  echo "Резервная копия $bak"
  saved=$bak/etc/beam2pk/lab
  mkdir -p "$saved" "$bak/etc/ndm"
- for file in init.d mihomo xkeen wireguard ndm/netfilter.d beam2pk/emergency-off.sh; do
+ for file in init.d mihomo xkeen wireguard ndm/netfilter.d beam2pk/emergency-off.sh opkg.conf opkg; do
   if [ -e "/opt/etc/$file" ]; then cp -a "/opt/etc/$file" "$bak/etc/$file"; fi
  done
  for file in data start-lab.sh setup-home.sh start-local.sh beam2pk-share.sh rules update.conf beam2pk; do
   if [ -e "$base/$file" ]; then cp -a "$base/$file" "$saved/"; fi
  done
  if [ -f "$base/beam2pk" ]; then cmp -s "$base/beam2pk" "$saved/beam2pk" || die "Ошибка копирования."; fi
+ backed_up=1
 }
 download(){
  if [ -n "${BUNDLE_DIR:-}" ]; then
@@ -77,6 +86,103 @@ valid_repo(){
  case "$1" in *[!A-Za-z0-9_./-]*) return 1 ;; esac
  printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$'
 }
+plan_quick(){
+ pinned_release
+ [ -n "$pinned_tag" ] && valid_repo "$pinned_repo" &&
+  printf '%s\n' "$pinned_sha" | grep -Eq '^[0-9a-f]{64}$' ||
+  die "Для --quick скачайте install.sh из готового выпуска Beam2PK."
+ [ -z "${BUNDLE_DIR:-}" ] || die "Для локального комплекта уберите --quick."
+ release=https://github.com/$pinned_repo/releases/download/$pinned_tag
+ need_xray=0
+ need_mihomo=0
+ add_files=''
+ case "$choice" in
+  both|xray)
+   for f in b2xcore geoip.dat geosite.dat; do
+    require_file "$f" xray
+   done
+   if { [ -e "$base/geoip.dat" ] && [ ! -e "$base/geosite.dat" ]; } ||
+      { [ ! -e "$base/geoip.dat" ] && [ -e "$base/geosite.dat" ]; }; then
+    die "Неполная пара геобаз Xray. Существующие файлы сохранены, проверьте их вручную."
+   fi
+   ;;
+ esac
+ case "$choice" in both|mihomo) require_file b2core mihomo ;; esac
+}
+quick_tools(){
+ # Do not enable services, replace BusyBox or upgrade installed packages.
+ # Use only the operator's configured Entware feeds, with explicit consent.
+ [ -x /opt/sbin/crond ] || die "Для защиты VPN нужен /opt/sbin/crond из BusyBox Entware. Проверьте Entware."
+ export SSL_CERT_FILE=/opt/etc/ssl/certs/ca-certificates.crt
+ missing=''
+ [ -x /opt/sbin/ip ] || missing="$missing ip-full"
+ [ -x /opt/sbin/iptables ] || missing="$missing iptables"
+ [ -x /opt/sbin/ipset ] || missing="$missing ipset"
+ [ -x /opt/bin/nice ] || missing="$missing coreutils-nice"
+ [ -s "$SSL_CERT_FILE" ] || missing="$missing ca-bundle"
+ command -v stty >/dev/null || missing="$missing coreutils-stty"
+ command -v nohup >/dev/null || missing="$missing coreutils-nohup"
+ [ -n "$missing" ] || return 0
+ echo "Не хватает утилит Entware. Пакеты:$missing."
+ [ -x /opt/bin/opkg ] && [ -t 0 ] || die "Установите пакеты Entware и повторите команду."
+ echo "Будут использованы настроенные источники opkg. Установленные пакеты останутся и при откате панели."
+ printf 'Установить эти пакеты и их зависимости? [y/N] '
+ read -r answer || die "Установка отменена."
+ case "$answer" in y|Y|yes|YES|да|Да) ;; *) die "Установка отменена." ;; esac
+ idle
+ backup
+ /opt/bin/opkg update || die "Не удалось обновить список пакетов Entware."
+ /opt/bin/opkg install $missing || die "Ошибка установки пакетов Entware. Проверьте вывод opkg."
+ for tool in /opt/sbin/ip /opt/sbin/iptables /opt/sbin/ipset /opt/bin/nice; do
+  [ -x "$tool" ] || die "После установки отсутствует $tool. Проверьте Entware."
+ done
+ [ -s "$SSL_CERT_FILE" ] || die "Нет корневых сертификатов Entware ($SSL_CERT_FILE)."
+}
+require_file(){
+ [ ! -L "$base/$1" ] || die "Найдена ссылка $base/$1. Проверьте установку."
+ if [ -e "$base/$1" ]; then
+  [ -f "$base/$1" ] && [ -s "$base/$1" ] || die "Некорректный файл $base/$1."
+  case "$1" in b2*) [ -x "$base/$1" ] || die "Проверьте права на запуск $base/$1." ;; esac
+  return 0
+ fi
+ add_files="$add_files $1"
+ case "$2" in xray) need_xray=1 ;; mihomo) need_mihomo=1 ;; esac
+}
+check_space(){
+ # Worst measured peaks include the staged panel, one compressed engine
+ # at a time, extracted files and a small reserve. Measure after backup too.
+ required=100
+ if [ "$need_xray" = 1 ] && [ "$need_mihomo" = 1 ]; then required=160; fi
+ free_k=$(df -k /opt/etc | awk 'END {if (NF>=4) print $(NF-2)}')
+ case "$free_k" in ''|*[!0-9]*) die "Не удалось проверить место на /opt." ;; esac
+ [ "$free_k" -ge "$((required*1024))" ] || die "Для установки нужно $required МиБ свободного места на /opt с учётом распаковки."
+}
+prepare_engines(){
+ export GOMAXPROCS=1 GOMEMLIMIT=20MiB GOGC=100
+ if [ "$need_xray" = 1 ]; then
+  echo "Загрузка и проверка Xray и геобаз ($arch)…"
+  /opt/bin/nice -n 10 "$work/lab/beam2pk" --prepare-engine=xray
+  test -s "$work/lab/geoip.dat" && test -s "$work/lab/geosite.dat" &&
+   "$work/lab/b2xcore" version >/dev/null || die "Не удалось проверить Xray."
+ fi
+ if [ "$need_mihomo" = 1 ]; then
+  echo "Загрузка и проверка Mihomo ($arch)…"
+  /opt/bin/nice -n 10 "$work/lab/beam2pk" --prepare-engine=mihomo
+  "$work/lab/b2core" -v >/dev/null || die "Не удалось проверить Mihomo."
+ fi
+}
+add_engines(){
+ # Existing installation: add missing files only. Hard links avoid a
+ # check/overwrite race and let rollback identify exactly our new files.
+ idle
+ linking=1
+ for f in $add_files; do
+  [ ! -e "$base/$f" ] && [ ! -L "$base/$f" ] &&
+   ln "$work/lab/$f" "$base/$f" || die "Не удалось добавить $f без замены существующих файлов."
+ done
+ linking=0
+ echo "Добавлены файлы:$add_files. Панель, пароль и действующие настройки сохранены."
+}
 ready(){
  "$svc" status >/dev/null 2>&1 &&
  curl -q --noproxy '*' -fsS -m 2 -o /dev/null http://127.0.0.1:8088/api/state &&
@@ -84,6 +190,11 @@ ready(){
 }
 rollback(){
  trap - EXIT
+ if [ "$linking" = 1 ]; then
+  for f in $add_files; do
+   if [ ! -L "$base/$f" ] && [ "$work/lab/$f" -ef "$base/$f" ]; then rm -f "$base/$f"; fi
+  done
+ fi
  if [ "$switched" = 1 ]; then
   echo "Ошибка запуска. Выполняется откат." >&2
   if [ -x "$svc" ]; then "$svc" stop || die "Проверьте службу и копию $bak."; fi
@@ -99,10 +210,18 @@ rollback(){
  if [ -n "$work" ]; then rm -rf "$work"; fi
 }
 main(){
+ quick=0
+ backed_up=0
  case "${1:-}" in
   --check|'') ;;
   --uninstall) ;;
-  *) die "Использование: install.sh [--check | --uninstall]" ;;
+  --quick)
+   quick=1
+   choice=${2:-both}
+   case "$choice" in both|xray|mihomo) ;; *) die "Укажите both, xray или mihomo." ;; esac
+   shift
+   ;;
+  *) die "Использование: install.sh [--quick [both|xray|mihomo] | --check | --uninstall]" ;;
  esac
  [ "$#" -le 1 ] || die "Слишком много аргументов."
  [ "$(id -u)" = 0 ] && [ -x /opt/bin/sh ] && [ -d /opt/etc/init.d ] || die "Нужны root и готовая Entware."
@@ -117,20 +236,32 @@ main(){
  fi
  if [ "${1:-}" != --uninstall ]; then
   detect
-  for x in ip curl sha256sum tar awk netstat cmp nice crond iptables ipset stty nohup pidof readlink mktemp; do command -v "$x" >/dev/null || die "Отсутствует $x в Entware."; done
+  for x in curl sha256sum tar awk netstat cmp pidof readlink mktemp; do command -v "$x" >/dev/null || die "Отсутствует $x в Entware."; done
+  read_home_port || die "Некорректный файл data/home-port. Нужен номер порта от 1024 до 65535."
+  if [ "$existing" = 0 ] && netstat -lnt | awk '$4 ~ /:8088$/ {busy=1} END{exit !busy}'; then die "Порт 8088 занят."; fi
+  if [ "$quick" = 1 ]; then
+   plan_quick
+   if [ -n "$add_files" ]; then
+    check_space
+    quick_tools
+   fi
+  fi
+  for x in ip nice crond iptables ipset stty nohup; do command -v "$x" >/dev/null || die "Отсутствует $x в Entware."; done
   [ -x /opt/bin/nice ] || die "Для запуска панели нужен /opt/bin/nice."
   addr=$(ip -4 -o addr show dev br0 | awk 'NR==1 { split($4,a,"/"); print a[1] }')
   [ -n "$addr" ] || die "На br0 нет IPv4."
-  read_home_port || die "Некорректный файл data/home-port. Нужен номер порта от 1024 до 65535."
-  if [ "$existing" = 0 ] && netstat -lnt | awk '$4 ~ /:8088$/ {busy=1} END{exit !busy}'; then die "Порт 8088 занят."; fi
   echo "Панель https://$addr:$home_port/"
   if [ "${1:-}" = --check ]; then return 0; fi
+ fi
+ if [ "$quick" = 1 ] && [ -z "${add_files:-}" ]; then
+  echo "Панель и выбранные ядра уже установлены. Изменений нет."
+  return 0
  fi
  idle
  if [ "${1:-}" = --uninstall ]; then
   [ "$existing" = 1 ] || die "Beam2PK не найдена."
   if [ -e "$base/data/share-wan" ] && [ -e /sys/class/net/b2wg0 ]; then
-   die "Сначала отзовите доступ Speedster и отключите вход WireGuard по инструкции wireguard.md."
+   die "Сначала отзовите доступ клиента и отключите вход WireGuard по инструкции wireguard.md."
   fi
   backup
   "$svc" stop
@@ -139,7 +270,9 @@ main(){
   echo "Панель снята с автозагрузки. Данные и ядра сохранены в $bak/removed."
   return 0
  fi
- if [ -n "${BUNDLE_DIR:-}" ]; then
+ if [ "$quick" = 1 ]; then
+  echo "Beam2PK $pinned_tag · $arch · $choice"
+ elif [ -n "${BUNDLE_DIR:-}" ]; then
   case "$BUNDLE_DIR" in /*) ;; *) die "Укажите абсолютный путь BUNDLE_DIR." ;; esac
   [ -r "$BUNDLE_DIR/checksums.txt" ] && [ -r "$BUNDLE_DIR/beam2pk-linux-$arch.tar.gz" ] || die "В BUNDLE_DIR нужны checksums.txt и архив beam2pk-linux-$arch.tar.gz."
  else
@@ -158,14 +291,35 @@ main(){
    printf '%s\n' "$UPDATE_KEY" | grep -Eq '^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$' || die "Ожидается публичный ключ Ed25519 в DER Base64."
   fi
  fi
- backup
+ if [ "$backed_up" = 0 ]; then backup; fi
+ if [ "$quick" = 1 ]; then check_space; fi
  mkdir -p /opt/etc/beam2pk
  work=$(mktemp -d /opt/etc/beam2pk/.install-XXXXXXXX) || die "Нет места для подготовки."
  switched=0
+ linking=0
  trap rollback EXIT
  trap 'exit 1' HUP INT TERM
  name=beam2pk-linux-$arch.tar.gz
- download checksums.txt
+ if [ "$quick" = 1 ]; then
+  sum=$pinned_sha
+ else
+  download checksums.txt
+  manifest_sum
+ fi
+ if [ -n "${SHA256:-}" ]; then [ "$sum" = "$SHA256" ] || die "Не совпала закреплённая контрольная сумма."; fi
+ download "$name"
+ (cd "$work" && printf '%s  %s\n' "$sum" "$name" | sha256sum -c -) || die "Архив повреждён."
+ mkdir -p "$work/lab/rules"
+ tar -xzOf "$work/$name" beam2pk > "$work/lab/beam2pk"
+ chmod 700 "$work/lab/beam2pk"
+ "$work/lab/beam2pk" --help >/dev/null 2>&1 || die "Сборка не запускается на этой модели."
+ if [ "$quick" = 1 ]; then
+  prepare_engines
+  if [ "$existing" = 1 ]; then add_engines; return 0; fi
+ fi
+ install_panel
+}
+manifest_sum(){
  if [ -z "${BUNDLE_DIR:-}" ]; then
   # Resolve 'latest' only once, so concurrent releases cannot mix versions.
   tag=$(awk -v repo="$REPO" 'NR==1 && NF==4 && $1=="#" && $2=="Beam2PK" && $3==repo {print $4}' "$work/checksums.txt")
@@ -175,13 +329,8 @@ main(){
  fi
  sum=$(awk -v name="$name" '{sub(/\r$/, "");sub(/^\*/, "", $2)} $2==name && NF==2 {count++; hash=$1} END{if(count==1)print hash}' "$work/checksums.txt")
  [ "${#sum}" = 64 ] && printf '%s\n' "$sum" | grep -Eq '^[a-fA-F0-9]+$' || die "Нет единственной корректной контрольной суммы."
- if [ -n "${SHA256:-}" ]; then [ "$sum" = "$SHA256" ] || die "Не совпала закреплённая контрольная сумма."; fi
- download "$name"
- (cd "$work" && printf '%s  %s\n' "$sum" "$name" | sha256sum -c -) || die "Архив повреждён."
- mkdir -p "$work/lab/rules"
- tar -xzOf "$work/$name" beam2pk > "$work/lab/beam2pk"
- chmod 700 "$work/lab/beam2pk"
- "$work/lab/beam2pk" --help >/dev/null 2>&1 || die "Сборка не запускается на этой модели."
+}
+install_panel(){
  if [ "$existing" = 1 ]; then
   if cmp -s "$base/beam2pk" "$work/lab/beam2pk"; then echo "Уже установлена эта сборка."; return 0; fi
   idle
@@ -216,8 +365,12 @@ main(){
   if ready; then
    switched=0
    echo "Панель доступна https://$addr:$home_port/"
-   if [ ! -x "$base/b2xcore" ]; then echo "Для Xray JSON добавьте проверенное ядро $base/b2xcore ($arch)."; fi
-   if [ ! -x "$base/b2core" ]; then echo "Для обычных списков добавьте проверенное ядро $base/b2core ($arch)."; fi
+   if [ "$quick" = 1 ]; then
+    echo "Ядра подготовлены ($choice). Добавьте подписку в панели. VPN пока выключен."
+   else
+    if [ ! -x "$base/b2xcore" ]; then echo "Для Xray JSON добавьте проверенное ядро $base/b2xcore ($arch)."; fi
+    if [ ! -x "$base/b2core" ]; then echo "Для обычных списков добавьте проверенное ядро $base/b2core ($arch)."; fi
+   fi
    return 0
   fi
  done

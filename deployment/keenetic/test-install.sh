@@ -19,16 +19,25 @@ cleanup(){
  case "$box" in /tmp/beam2pk-fixture.????????) test ! -L "$box" && rm -rf "$box" ;; esac
 }
 trap cleanup EXIT
-mkdir -p "$box"/{bundle,pkg/rules,opt/bin,opt/etc/init.d,opt/root}
+mkdir -p "$box"/{bundle,pkg/rules,opt/bin,opt/sbin,opt/etc/init.d,opt/etc/ssl/certs,opt/root}
+cp deployment/keenetic/pin-installer.sh "$box/"
 cp deployment/keenetic/data/ru-lan.txt "$box/pkg/rules/"
 # No code from the real init service or a host network tool is executed.
 cp /bin/sh "$box/opt/bin/sh"
-cp /bin/sh "$box/opt/bin/nice"
+printf '#!/bin/sh\nshift 2\nexec "$@"\n' >"$box/opt/bin/nice"
+chmod 700 "$box/opt/bin/nice"
+for f in ip iptables ipset crond; do cp "$box/opt/bin/nice" "$box/opt/sbin/$f"; done
+echo fixture >"$box/opt/etc/ssl/certs/ca-certificates.crt"
 cat > "$box/tools" <<'EOF'
 id(){ echo 0; }
 uname(){ echo aarch64; }
 date(){ echo "$CLOCK"; }
-pidof(){ return 1; }
+pidof(){ [ "${TEST_ACTIVE:-}" = "$1" ]; }
+df(){ echo "fixture 1024000 1024 ${TEST_FREE:-204800} 1% /opt"; }
+ln(){
+ if [ "${FAIL_LINK:-}" = "${1##*/}" ]; then return 1; fi
+ command ln "$@"
+}
 crond(){ return 1; }
 iptables(){ return 1; }
 ipset(){ return 1; }
@@ -46,6 +55,9 @@ curl(){
    cat "$TEST_DIR/bundle/checksums.txt" >>"$path" ;;
   https://github.com/fixture/Beam2PK/releases/download/v1.2.3/beam2pk-linux-arm64.tar.gz)
    cp "$TEST_DIR/bundle/beam2pk-linux-arm64.tar.gz" "$path" ;;
+  https://github.com/fixture/Beam2PK/releases/download/preview-0.20.1/beam2pk-linux-arm64.tar.gz)
+   cp "$TEST_DIR/bundle/beam2pk-linux-arm64.tar.gz" "$path"
+   if [ -f "$TEST_DIR/damage" ]; then echo bad >>"$path"; fi ;;
   *) return 1 ;;
  esac
 }
@@ -156,3 +168,88 @@ test ! -e "$base"
 test ! -e started
 grep -q fixture opt/root/backup-beam2pk-20261223-0007/removed/data/home-https.json
 echo "Installer and rollback OK"
+
+# Fake the downloaded CLI and its engines, including a failed second download.
+unset BUNDLE_DIR LAN_PORT
+cat >pkg/beam2pk <<'EOF'
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+ --help) exit 0 ;;
+ --prepare-engine=xray)
+  printf '#!/bin/sh\n[ "$1" = version ]\n' >b2xcore
+  chmod 700 b2xcore
+  echo geo >geoip.dat
+  echo site >geosite.dat ;;
+ --prepare-engine=mihomo)
+  [ ! -e "$TEST_DIR/fail_mihomo" ]
+  printf '#!/bin/sh\n[ "$1" = -v ]\n' >b2core
+  chmod 700 b2core ;;
+ *) exit 1 ;;
+esac
+EOF
+tar -czf "bundle/$archive" -C pkg beam2pk setup-home.sh S99beam2pk start-lab.sh start-local.sh beam2pk-share.sh rules
+for arch in arm mipsle mips; do cp "bundle/$archive" "bundle/beam2pk-linux-$arch.tar.gz"; done
+if CLOCK=20261223-0010 bash install.sh --quick; then exit 1; fi
+cp install.sh bundle/
+bash pin-installer.sh bundle fixture/Beam2PK preview-0.20.1
+quick(){ CLOCK="20261223-$1" bash bundle/install.sh --quick "${@:2}"; }
+if TEST_FREE=10240 quick 0011 || quick 0012 unknown || TEST_ACTIVE=b2core quick 0013; then exit 1; fi
+for stamp in 0010 0011 0012 0013; do test ! -e "opt/root/backup-beam2pk-20261223-$stamp"; done
+touch damage
+if quick 0014; then exit 1; fi
+rm damage
+touch fail_mihomo
+if quick 0015; then exit 1; fi
+rm fail_mihomo
+test ! -e "$base"
+test ! -e opt/etc/init.d/S99beam2pk
+test -z "$(find opt/etc/beam2pk -name '.install-*' -print)"
+cat >opt/bin/opkg <<'EOF'
+#!/bin/sh
+set -eu
+cd "$TEST_DIR"
+test -d "opt/root/backup-beam2pk-$CLOCK"
+echo "$*" >>opkg-log
+case "$*" in
+ update) ;;
+ 'install ipset') cp opt/bin/nice opt/sbin/ipset ;;
+ *) exit 1 ;;
+esac
+EOF
+chmod 700 opt/bin/opkg
+rm opt/sbin/ipset
+if quick 0023 <<<n; then exit 1; fi
+test ! -e opkg-log
+test ! -e opt/root/backup-beam2pk-20261223-0023
+quick 0016 <<<y
+cmp <(printf 'update\ninstall ipset\n') opkg-log
+test -f started
+test -x "$base/b2xcore" && test -x "$base/b2core"
+test -s "$base/geoip.dat" && test -s "$base/geosite.dat"
+quick 0017
+test ! -e opt/root/backup-beam2pk-20261223-0017
+CLOCK=20261223-0018 bash install.sh --uninstall
+TEST_FREE=120000 quick 0019 mihomo
+test ! -e "$base/b2xcore"
+test ! -e "$base/geoip.dat"
+printf '#!/bin/sh\n# custom\n' >"$base/b2core"
+chmod 700 "$base/b2core"
+echo password >"$base/data/home-https.json"
+echo old-panel >>"$base/beam2pk"
+if FAIL_LINK=geosite.dat quick 0020; then exit 1; fi
+test -d opt/root/backup-beam2pk-20261223-0020
+test ! -e "$base/geoip.dat"
+test ! -e "$base/b2xcore"
+echo partial >"$base/geoip.dat"
+if quick 0021; then exit 1; fi
+grep -q partial "$base/geoip.dat"
+rm "$base/geoip.dat"
+quick 0022 xray
+test -f started
+test -x "$base/b2xcore"
+grep -q old-panel "$base/beam2pk"
+grep -q custom "$base/b2core"
+grep -q password "$base/data/home-https.json"
+echo "Quick installer, integrity, disk space and engine rollback OK"
