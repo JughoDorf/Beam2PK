@@ -22,6 +22,12 @@
 
 Основной сценарий работы панели проверялся на Keenetic Hopper KN-3811. Сборки ARM64, ARMv7, MIPS и MIPSLE не гарантируют совместимость с любой моделью. Подписок, ключей и готовых VPN-серверов в поставке нет.
 
+Для [предварительного выпуска 0.20.1](https://github.com/JughoDorf/Beam2PK/releases/tag/preview-0.20.1) понадобятся работающая Entware, `curl`, `mktemp`, `sha256sum`, доступ к GitHub и 160 МиБ на накопителе помимо резервной копии. На [сайте проекта](https://jughodorf.github.io/beam-site/beam2pk.html#install) можно скопировать команду для одного или обоих ядер.
+
+~~~sh
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/preview-0.20.1/install.sh; echo "e34132ee706fddca73c3b991cb156197d33fc0afb70098c4bc09fc4146df8b7a  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
+~~~
+
 ### Ручная установка из локального комплекта
 
 1. [Проверьте роутер и сделайте резервную копию](docs/install.md#check). Проверьте доступ в интернет до установки.
