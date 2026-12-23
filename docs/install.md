@@ -52,11 +52,7 @@ test -c /dev/net/tun && echo 'TUN OK'
 
 Если Entware готова, откройте **интерактивный SSH-терминал Entware от root**. Нужны работающий HTTPS к GitHub, `curl`, `mktemp`, `sha256sum`, BusyBox с `/opt/sbin/crond` и свободное место на разделе `/opt`. Оставьте 160 МиБ при установке обоих ядер или 100 МиБ для одного, плюс место под резервную копию. Это объём на накопителе.
 
-Скопируйте строку целиком. Она проверит SHA-256 установщика [preview-0.20.1](https://github.com/JughoDorf/Beam2PK/releases/tag/preview-0.20.1) перед запуском. Для другого выпуска используйте команду из его описания.
-
-~~~sh
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -qfsSL --proto =https -o "$f" https://github.com/JughoDorf/Beam2PK/releases/download/preview-0.20.1/install.sh; echo "e34132ee706fddca73c3b991cb156197d33fc0afb70098c4bc09fc4146df8b7a  $f" | sha256sum -c -; /opt/bin/sh "$f" --quick)
-~~~
+В [описании выпуска 0.20.2](https://github.com/JughoDorf/Beam2PK/releases/tag/v0.20.2) скопируйте команду целиком. Она проверяет SHA-256 установщика перед запуском. Для другого выпуска возьмите команду из его описания.
 
 | Конец команды | Что установится вместе с панелью |
 | --- | --- |
