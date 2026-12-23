@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход · Beam2PK</title>
+<link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/app.css"><script defer src="/login.js"></script>
+</head>
+<body class="signin">
+<main class="signinBox">
+ <div class="brand"><img src="/mark.svg" width="36" height="36" alt="">Beam2PK</div>
+ <h1>Вход в панель</h1>
+ <p id="subtitle">Подключитесь к домашней сети и введите пароль Beam2PK.</p>
+ <form id="sessionForm" method="post">
+  <input type="text" name="username" value="Beam2PK" autocomplete="username" hidden>
+  <label for="secret" id="secretLabel">Пароль</label>
+  <div class="field"><input type="password" id="secret" name="password" autocomplete="current-password" maxlength="256" autofocus required><button type="button" aria-pressed="false" id="showPass">Показать</button></div>
+  <section id="change" hidden>
+   <label for="next">Новый пароль</label>
+   <input type="password" id="next" autocomplete="new-password" maxlength="256" minlength="6" placeholder="От 6 символов">
+   <small>От 6 до 128 символов. Без пробелов в начале и конце.</small>
+   <label for="again">Повторите пароль</label>
+   <input type="password" id="again" autocomplete="new-password" maxlength="256">
+  </section>
+  <p id="authError" role="alert" hidden></p>
+  <button class="primary" type="submit" id="continue">Войти</button>
+  <a href="/" id="back" hidden>Вернуться в панель</a>
+ </form>
+ <small>Домашняя сеть · HTTPS</small>
+</main></body></html>

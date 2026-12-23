@@ -1,0 +1,106 @@
+package update
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestSignedUpgrade(t *testing.T) {
+	pub, priv, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	der, e := x509.MarshalPKIXPublicKey(pub)
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw := "owner/project " + base64.StdEncoding.EncodeToString(der)
+	src, e := parseSource([]byte(raw))
+	if e != nil {
+		t.Fatal(e)
+	}
+	hash := sha256.Sum256([]byte("binary"))
+	digest := hex.EncodeToString(hash[:])
+	const file = "beam2pk-linux-arm64"
+	data := []byte("# Beam2PK owner/project v1.10.0\n" + digest + "  " + file + "\n")
+	sig := ed25519.Sign(priv, data)
+	tag, got, e := verify(src, data, sig, file, "v1.9.9")
+	if e != nil || got != digest || tag != "v1.10.0" {
+		t.Fatal(tag, got, e)
+	}
+	for _, test := range []struct {
+		file, current string
+		want          error
+	}{{file, "v1.10.0", errSame}, {file, "v1.11.0", errSignature}, {file + "x", "", errSignature}, {file, "not-a-tag", errSignature}} {
+		if _, _, e = verify(src, data, sig, test.file, test.current); e != test.want {
+			t.Fatal(test, e)
+		}
+	}
+	for _, bad := range []string{"owner/other", "v01.0.0", "", digest + "  " + file + "\n" + digest + "  " + file} {
+		manifest := []byte("# Beam2PK owner/project v1.10.0\n" + bad)
+		if _, _, e = verify(src, manifest, ed25519.Sign(priv, manifest), file, ""); e == nil {
+			t.Fatal("accepted malformed manifest")
+		}
+	}
+	data[5] ^= 1
+	if _, _, e = verify(src, data, sig, file, ""); e != errSignature {
+		t.Fatal("tampered manifest")
+	}
+	for _, bad := range []string{"", raw + " more", strings.Replace(raw, "owner/project", "a/../../b", 1), strings.Replace(raw, "owner/project", "https://bad", 1), "owner/project bad"} {
+		if _, e = parseSource([]byte(bad)); e == nil {
+			t.Fatal("bad source")
+		}
+	}
+}
+
+func TestDownloadScope(t *testing.T) {
+	for uri, want := range map[string]bool{
+		"https://github.com/owner/project":                  true,
+		"https://release-assets.githubusercontent.com/file": true,
+		"http://github.com/file":                            false,
+		"https://github.com:123/file":                       false,
+		"https://github.com.local/file":                     false,
+		"https://user@github.com/file":                      false,
+		"https://127.0.0.1/":                                false,
+	} {
+		u, e := url.Parse(uri)
+		if e != nil || allowed(u) != want {
+			t.Fatal(uri)
+		}
+	}
+	if Available() {
+		t.Fatal("test binary must not self-update")
+	}
+	if _, err := Apply(context.Background()); err != errDisabled {
+		t.Fatal(err)
+	}
+}
+func TestStageAtomic(t *testing.T) {
+	dir := t.TempDir()
+	body := "trusted test binary"
+	hash := sha256.Sum256([]byte(body))
+	digest := hex.EncodeToString(hash[:])
+	if _, e := stage(dir, strings.NewReader(body+" bad"), digest); e != errSignature {
+		t.Fatal("changed binary")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatal("stale stage file")
+	}
+	p, e := stage(dir, strings.NewReader(body), digest)
+	if e != nil {
+		t.Fatal(e)
+	}
+	got, e := os.ReadFile(p)
+	if e != nil || string(got) != body {
+		t.Fatal("wrong file", e)
+	}
+}

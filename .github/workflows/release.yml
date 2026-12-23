@@ -1,0 +1,114 @@
+name: Beam2PK packages
+on:
+  push:
+    tags: ['v*', 'preview-*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOTELEMETRY: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Check release and run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^(v|preview-)(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$ ]]
+          test -s LICENSE
+          test -s THIRD_PARTY_NOTICES.md
+          go mod download
+          go mod verify
+          go generate ./internal/web
+          test -s internal/web/share_routes.json
+          for asset in internal/web/static/*; do
+            [[ "$asset" == *.gz ]] || gzip -dc "$asset.gz" | cmp - "$asset"
+          done
+          go test ./...
+          go vet ./...
+          bash deployment/keenetic/test-install.sh
+          data=deployment/keenetic/data
+          go run ./cmd/prepare-rules
+          cp "$data"/{ru-lan.txt,checksums.txt} bin/rules/
+          (cd bin/rules && sha256sum --strict -c checksums.txt)
+      - name: Build static binaries and Entware bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          flags="-s -w"
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            flags+=" -X beam2pk/internal/update.buildTag=$GITHUB_REF_NAME -X beam2pk/internal/web.Version=${GITHUB_REF_NAME#v}"
+          else
+            flags+=" -X beam2pk/internal/web.Version=${GITHUB_REF_NAME#preview-}-preview"
+          fi
+          sed "s|^REPO=.*|REPO=\${REPO:-$GITHUB_REPOSITORY}|" install.sh >dist/install.sh
+          for arch in arm64 mipsle mips arm; do
+            stem="beam2pk-linux-$arch"
+            GOOS=linux GOARCH="$arch" GOMIPS=softfloat GOARM=7 go build -trimpath \
+              -ldflags="$flags" \
+              -o "dist/$stem" ./cmd/beam2pk
+            stage=$(mktemp -d)
+            mkdir -p "$stage/rules"
+            cp "dist/$stem" "$stage/beam2pk"
+            cp deployment/keenetic/{start-local.sh,start-lab.sh,setup-home.sh,S99beam2pk,beam2pk-share.sh} "$stage/"
+            cp docs/{keenetic-lab.md,install.md,wireguard.md} "$stage/"
+            cp docs/router-local.md "$stage/README.md"
+            cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+            cp bin/rules/{ru,category-ru}.mrs "$stage/rules/"
+            cp deployment/keenetic/data/ru-lan.txt "$stage/rules/"
+            chmod 700 "$stage"/{beam2pk,S99beam2pk,*.sh}
+            tar -C "$stage" -czf "dist/$stem.tar.gz" beam2pk start-local.sh start-lab.sh setup-home.sh S99beam2pk \
+              keenetic-lab.md install.md README.md wireguard.md beam2pk-share.sh LICENSE THIRD_PARTY_NOTICES.md \
+              rules/ru.mrs rules/category-ru.mrs rules/ru-lan.txt
+          done
+          (cd dist
+            printf '# Beam2PK %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > checksums.txt
+            sha256sum beam2pk-linux-* install.sh >>checksums.txt
+          )
+          bash tests/install-release.sh dist
+      - name: Publish standalone preview for manual installation
+        if: startsWith(github.ref, 'refs/tags/preview-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+            --title "Beam2PK ${GITHUB_REF_NAME#preview-} · Предварительная сборка" \
+            --notes-file docs/preview.md dist/install.sh dist/checksums.txt dist/*.tar.gz dist/beam2pk-linux-{arm64,mipsle,mips,arm} dist/LICENSE dist/THIRD_PARTY_NOTICES.md
+      - name: Sign release checksums with Ed25519
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGNING_KEY: ${{ secrets.BEAM2PK_ED25519_PEM }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY" || { echo "Configure BEAM2PK_ED25519_PEM in the release environment"; exit 1; }
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" >"$key"
+          unset SIGNING_KEY
+          openssl pkey -in "$key" -pubout -outform DER | openssl base64 -A | grep -Eq '^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$'
+          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/checksums.txt -out dist/checksums.sig
+          test "$(wc -c <dist/checksums.sig)" -eq 64
+          openssl pkeyutl -verify -pubin -inkey <(openssl pkey -in "$key" -pubout) \
+            -rawin -in dist/checksums.txt -sigfile dist/checksums.sig
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/beam2pk-linux-* dist/install.sh dist/checksums.txt dist/checksums.sig dist/LICENSE dist/THIRD_PARTY_NOTICES.md

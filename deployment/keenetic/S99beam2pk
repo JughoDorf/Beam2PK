@@ -1,0 +1,38 @@
+#!/opt/bin/sh
+# Only manage the dedicated Beam2PK panel. No proxy or routing changes on boot.
+umask 077
+export PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/opt/usr/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+base=/opt/etc/beam2pk/lab
+cd "$base" || exit 1
+binary=$(readlink -f "$base/beam2pk") || exit 1
+panel_pid() {
+ for p in $(pidof beam2pk 2>/dev/null); do
+  if [ "$(readlink -f "/proc/$p/exe" 2>/dev/null)" = "$binary" ] && tr '\000' '\n' <"/proc/$p/cmdline" | grep -qx -- '--router-lab'; then
+   echo "$p"
+   return 0
+  fi
+ done
+ return 1
+}
+start_panel() {
+ if panel_pid >/dev/null; then return 0; fi
+ test -x ./start-lab.sh && test -x ./beam2pk || return 1
+ nohup ./start-lab.sh </dev/null >start.log 2>&1 &
+}
+stop_panel() {
+ p=$(panel_pid) || return 0
+ [ "$(readlink -f "/proc/$p/exe")" = "$binary" ] || return 1
+ kill -TERM "$p" || return 1
+ for wait_s in 1 2 3 4 5; do
+  if ! panel_pid >/dev/null; then return 0; fi
+  sleep 1
+ done
+ if panel_pid >/dev/null; then return 1; fi
+}
+case "$1" in
+ start) start_panel ;;
+ stop) stop_panel ;;
+ restart) stop_panel && start_panel ;;
+ status|check) if panel_pid >/dev/null; then echo 'Beam2PK running'; else echo 'Beam2PK stopped'; exit 1; fi ;;
+ *) exit 0 ;;
+esac

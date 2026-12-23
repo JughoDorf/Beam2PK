@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beam2PK</title>
+<link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<aside>
+ <a class="brand" href="#home"><img src="/mark.svg" width="36" height="36" alt="">Beam2PK</a>
+ <nav>
+  <a href="#home"><i data-i="home"></i>Главная</a>
+  <a href="#subs"><i data-i="box"></i>Подписки<span id="count"></span></a>
+  <a href="#stars"><i data-i="star"></i>Избранное<span id="nstar"></span></a>
+  <button data-do="access"><i data-i="shield"></i>Доступ</button>
+  <a href="#diag"><i data-i="activity"></i>Диагностика</a>
+ </nav>
+ <div class="account" hidden><a href="/password" aria-label="Сменить пароль" title="Сменить пароль"><i data-i="key"></i><span>Сменить пароль</span></a><button type="button" id="logout" title="Выйти из Beam2PK"><i data-i="exit"></i>Выйти</button></div>
+ <div class="foot"><i data-i="desktop"></i><div><span id="place">Локально на ПК</span><small id="version">Beam2PK</small></div></div>
+</aside>
+<main>
+ <header><h1>Главная</h1><button class="primary" data-do="add"><i data-i="plus"></i>Добавить подписку</button></header>
+ <section id="gateway" hidden aria-live="polite"></section>
+ <section id="summary"></section>
+ <section id="proxyBar" hidden aria-label="Локальный прокси"></section>
+ <div id="probeState" role="status" hidden></div>
+ <div id="library" hidden></div>
+ <section id="diagnostics" hidden></section>
+ <section id="catalog">
+  <div class="tools">
+   <h2>Профили <span id="amount"></span></h2>
+   <label class="search"><i data-i="search"></i><input id="query" type="search" placeholder="Поиск" aria-label="Поиск профиля"></label>
+   <button id="sort" data-do="order" class="square" title="Сортировка" aria-label="Сортировка"><i data-i="sort"></i></button>
+   <button id="measure" data-do="probe"><i data-i="bolt"></i>Проверить пинг</button>
+  </div>
+  <div id="results" class="results" hidden></div>
+  <div id="profiles"></div>
+ </section>
+ <p id="note" class="note"></p>
+ <p class="note"><a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
+</main>
+<dialog id="modal"><div class="dialoghead"><h2 id="modalTitle"></h2><button class="square" data-do="close" aria-label="Закрыть"><i data-i="x"></i></button></div>
+ <div id="body"></div><div role="alert" id="error"></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
