@@ -10,6 +10,25 @@ import (
 
 const gateSpec = " hash:net family inet hashsize 64 maxelem 4 timeout 35"
 
+// ipset 7.24 on Linux 6.12 also prints the default bucket size and a
+// per-set random uint32 seed. Accept only this exact alternative. An
+// extra line (even a single member) must still fail the empty-set check.
+func gateHeader(saved, name string) bool {
+	if name != gate && name != lease {
+		return false
+	}
+	tail, ok := strings.CutPrefix(saved, "create "+name+gateSpec)
+	if !ok || tail == "" {
+		return ok
+	}
+	seed, ok := strings.CutPrefix(tail, " bucketsize 12 initval 0x")
+	if !ok || len(seed) == 0 || len(seed) > 8 {
+		return false
+	}
+	_, err := strconv.ParseUint(seed, 16, 32)
+	return err == nil
+}
+
 type rulesBusy struct{}
 
 func (rulesBusy) Error() string {
@@ -23,16 +42,21 @@ var errRulesBusy error = rulesBusy{}
 // every remaining rule an exact, ordered subset of our own plan.
 type emptyRules struct {
 	chain, wg, gate, lease bool
+	quicTail               bool
 	bridgeJump             string
-	fragments              [len(bypassDestinations) + 2]bool
+	fragments              [len(bypassDestinations) + maxOverlayRules + 2]bool
 }
 
-func fragment(i int) (saved, args string) {
+func (t *Trial) fragment(i int) (saved, args string) {
 	if i < len(bypassDestinations) {
 		args = "-d " + bypassDestinations[i] + " -j RETURN"
 		return args, args
 	}
-	proto := [...]string{"tcp", "udp"}[i-len(bypassDestinations)]
+	i -= len(bypassDestinations)
+	if i < len(t.overlay) {
+		return t.overlay[i], t.overlay[i]
+	}
+	proto := [...]string{"tcp", "udp"}[i-len(t.overlay)]
 	prefix := "-p " + proto + " -m set --match-set " + lease + " src -j MARK "
 	return prefix + "--set-xmark " + mark + "/0xffffffff", prefix + "--set-mark " + mark
 }
@@ -56,7 +80,7 @@ func (t *Trial) emptySet(name string, refs int) bool {
 	}
 	// Any member (even one about to expire) contributes another line.
 	saved, err := t.run("ipset save " + name)
-	return err == nil && saved == "create "+name+gateSpec
+	return err == nil && gateHeader(saved, name)
 }
 
 func (t *Trial) inspectEmpty() (emptyRules, bool) {
@@ -102,22 +126,28 @@ func (t *Trial) inspectEmpty() (emptyRules, bool) {
 	const matchGate = " -m set --match-set " + gate + " src -j " + chain
 	const prefix = "-A " + chain + " "
 	next, leaseRefs := 0, 0
+	marksAt := len(bypassDestinations) + len(t.overlay)
 	expected := "-N " + chain
 	for _, line := range strings.Split(out, "\n") {
 		if strings.HasPrefix(line, prefix) {
-			if !s.chain || !s.lease {
+			if !s.chain || !s.lease || s.quicTail {
 				return s, false
 			}
-			for ; next < len(s.fragments); next++ {
-				saved, _ := fragment(next)
+			if line == prefix+quicTail && next == marksAt+2 && s.fragments[marksAt+1] {
+				s.quicTail = true
+				expected += "\n" + line
+				continue
+			}
+			for ; next < marksAt+2; next++ {
+				saved, _ := t.fragment(next)
 				if line == prefix+saved {
 					break
 				}
 			}
-			if next == len(s.fragments) {
+			if next == marksAt+2 {
 				return s, false
 			}
-			if next >= len(bypassDestinations) {
+			if next >= marksAt {
 				leaseRefs++
 			}
 			s.fragments[next] = true
@@ -161,9 +191,14 @@ func (t *Trial) inspectEmpty() (emptyRules, bool) {
 		if e != nil || list != expected {
 			return s, false
 		}
+		if s.quicTail {
+			if _, e := t.run("iptables -t mangle -C " + chain + " " + quicTail); e != nil {
+				return s, false
+			}
+		}
 		for i, present := range s.fragments {
 			if present {
-				_, args := fragment(i)
+				_, args := t.fragment(i)
 				if _, e := t.run("iptables -t mangle -C " + chain + " " + args); e != nil {
 					return s, false
 				}
@@ -211,9 +246,12 @@ func (t *Trial) removeEmptyRules() bool {
 		}
 	}
 	if s.chain {
+		if s.quicTail && t.undo("iptables -t mangle -D "+chain+" "+quicTail) != nil {
+			return false
+		}
 		for i, present := range s.fragments {
 			if present {
-				_, args := fragment(i)
+				_, args := t.fragment(i)
 				if t.undo("iptables -t mangle -D "+chain+" "+args) != nil {
 					return false
 				}

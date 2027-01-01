@@ -12,14 +12,39 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
+	"strings"
 	"time"
 
+	"beam2pk/internal/routing"
 	"beam2pk/internal/subs"
 )
 
 var ErrXray = errors.New("Xray не запустился. Проверьте ядро, параметры профиля и файлы геобаз.")
-var ErrProfile = errors.New("Профиль Xray содержит неподдерживаемые параметры. Проверьте профиль или выберите Mihomo.")
+var ErrProviderResolver = errors.New("Не удалось определить адрес DNS-сервера подписки. Проверьте DNS роутера.")
+var ErrProviderDNS = fmt.Errorf("%w Проверьте DNS подписки или вручную выберите «РФ напрямую».", ErrProfile)
+
+type providerDNSProblem struct{ message string }
+
+func (e *providerDNSProblem) Error() string { return e.message }
+func (e *providerDNSProblem) Unwrap() error { return ErrProviderDNS }
+
+// Avoid echoing provider content or arbitrary wrappers into the UI and history.
+func ProviderDNSMessage(err error) string {
+	var e *providerDNSProblem
+	if errors.As(err, &e) && e != nil {
+		return e.message
+	}
+	return ErrProviderDNS.Error()
+}
+
+var (
+	ErrProfile       = errors.New("Не удалось применить профиль Xray.")
+	errNativeExits   = fmt.Errorf("%w Проверьте параметры VLESS, транспорта и TLS.", ErrProfile)
+	errNativeRules   = fmt.Errorf("%w Проверьте правила маршрутизации и DNS в подписке.", ErrProfile)
+	errNativeSkipped = fmt.Errorf("%w Часть правил ссылается на отсутствующие выходы, геоданные или неподдерживаемые условия.", ErrProfile)
+	errNativeBalance = fmt.Errorf("%w Настройки балансировки или проверки узлов провайдера не поддерживаются.", ErrProfile)
+)
 
 func ProfileRunner(local bool) Runner {
 	r := Local()
@@ -41,6 +66,8 @@ func Xray() Runner {
 
 type object = map[string]any
 type nativePlan struct {
+	smartDeny      []object
+	region         routing.RegionSource
 	load           map[string]object
 	ping           object
 	exits          []subs.NativeExit
@@ -50,6 +77,7 @@ type nativePlan struct {
 	rules          []object
 	dns            object
 	skipped        int
+	unresolved     int
 	domainStrategy string
 	selectors      map[string][]int
 	timings        map[int]int
@@ -63,13 +91,129 @@ type NativeSample struct {
 	Skipped int
 }
 
+// Panel-managed modes only select exits from the default TCP group.
+// Resolve its membership from tags before any DNS or HTTPS I/O. The
+// temporary tag map never enters a core configuration.
+func managedCandidates(ctx context.Context, exits []subs.NativeExit, raw []byte) (string, []int, error) {
+	meta := nativePlan{exits: exits, outs: make([]object, len(exits))}
+	for i := range exits {
+		meta.outs[i] = object{"tag": fmt.Sprint("exit-", i, "-")}
+	}
+	if err := meta.providerRules(ctx, raw, "", true); err != nil {
+		if errors.Is(err, ErrProfile) {
+			return "", nil, errNativeRules
+		}
+		return "", nil, err
+	}
+	if meta.skipped != 0 {
+		return "", nil, errNativeSkipped
+	}
+	group := meta.tcpGroup()
+	ids := make([]int, 0, len(exits))
+	for i := range exits {
+		if meta.eligibleExit(group, i) {
+			ids = append(ids, i)
+		}
+	}
+	return group, ids, nil
+}
+
+var ErrExitPolicy = fmt.Errorf("%w Правила подписки требуют другой сервер. Выберите совместимый узел или режим «РФ напрямую».", ErrProfile)
+
+// Resolve and load exactly one VLESS outbound. Other tags exist only while
+// validating provider rules. A required disjoint group must never be silently
+// redirected to the selected server, DIRECT or an alternative VPN.
+func (r Runner) fixedPlan(ctx context.Context, p subs.Profile, exits []subs.NativeExit, provider bool) (*nativePlan, error) {
+	index := -1
+	for i, v := range exits {
+		if v.Node.Name == p.Pinned {
+			if index != -1 {
+				return nil, errNativeExits
+			}
+			index = i
+		}
+	}
+	if index < 0 {
+		return nil, errNativeExits
+	}
+	selected := exits[index]
+	tag := fmt.Sprint("exit-", index, "-")
+	plan := &nativePlan{domainStrategy: "AsIs", exits: []subs.NativeExit{selected}, pinIssues: []string{""}}
+	if provider && !(r.Gateway && r.Routing.replacesProvider()) {
+		meta := nativePlan{exits: exits, outs: make([]object, len(exits)), domainStrategy: "AsIs"}
+		for i := range exits {
+			meta.outs[i] = object{"tag": fmt.Sprint("exit-", i, "-")}
+		}
+		if err := meta.providerRules(ctx, p.XrayJSON, r.assetDir(), false); err != nil {
+			if errors.Is(err, ErrProviderDNS) {
+				return nil, err
+			}
+			if errors.Is(err, ErrProfile) {
+				return nil, errNativeRules
+			}
+			return nil, err
+		}
+		if meta.skipped != 0 {
+			return nil, errNativeSkipped
+		}
+		for _, rule := range meta.rules {
+			dst, _ := rule["outboundTag"].(string)
+			switch {
+			case dst == tag || dst == "local" || dst == "deny":
+			case slices.Contains(meta.selectors[dst], index):
+				rule["outboundTag"] = tag
+			default:
+				return nil, ErrExitPolicy
+			}
+		}
+		plan.rules, plan.domainStrategy, plan.dns = meta.rules, meta.domainStrategy, meta.dns
+	}
+	child, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	pin, err := r.pin(child, selected.Node)
+	if err != nil {
+		return nil, ErrAddress
+	}
+	plan.outs = []object{selected.Config(pin, tag)}
+	plan.endpoints = []string{net.JoinHostPort(pin.Host, fmt.Sprint(pin.Port))}
+	return plan, nil
+}
+
 func (r Runner) nativePlan(ctx context.Context, p subs.Profile, nodes []subs.Node, provider bool) (*nativePlan, error) {
 	exits, e := p.NativeExits(nodes)
 	if e != nil {
-		return nil, ErrProfile
+		return nil, errNativeExits
 	}
-	plan := &nativePlan{domainStrategy: "AsIs", exits: exits, outs: make([]object, len(exits)), endpoints: make([]string, len(exits)), pinIssues: make([]string, len(exits))}
-	parallel(ctx, len(exits), func(i int) {
+	var denies []object
+	if provider && r.Gateway && r.Routing.Mode == "smart" && len(p.XrayJSON) > 0 {
+		denies, e = r.smartBlocks(ctx, p.XrayJSON)
+		if e != nil {
+			return nil, e
+		}
+	}
+	if p.Pinned != "" {
+		fixed, err := r.fixedPlan(ctx, p, exits, provider)
+		if err == nil {
+			fixed.smartDeny = denies
+		}
+		return fixed, err
+	}
+	plan := &nativePlan{smartDeny: denies, domainStrategy: "AsIs", exits: exits, outs: make([]object, len(exits)), endpoints: make([]string, len(exits)), pinIssues: make([]string, len(exits))}
+	managed := provider && r.Gateway && r.Routing.replacesProvider()
+	var primary string
+	var candidates []int
+	count := len(exits)
+	if managed {
+		primary, candidates, e = managedCandidates(ctx, exits, p.XrayJSON)
+		if e != nil {
+			return nil, e
+		}
+		count = len(candidates)
+	}
+	parallelLimit(ctx, count, r.concurrency, func(i int) {
+		if managed {
+			i = candidates[i]
+		}
 		child, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		v := exits[i]
@@ -91,17 +235,46 @@ func (r Runner) nativePlan(ctx context.Context, p subs.Profile, nodes []subs.Nod
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if managed {
+		if primary != "" {
+			// A failed resolution must never widen the group to another exit.
+			live := candidates[:0]
+			for _, i := range candidates {
+				if plan.outs[i] != nil {
+					live = append(live, i)
+				}
+			}
+			if len(live) == 0 {
+				return nil, ErrAddress
+			}
+			plan.rules = []object{{"type": "field", "network": "tcp,udp", "outboundTag": primary}}
+			if strings.HasPrefix(primary, "balance:") {
+				plan.selectors = map[string][]int{primary: live}
+			}
+		}
+		return plan, nil
+	}
 	if provider {
-		if err := plan.providerRules(ctx, p.XrayJSON, r.assetDir(), r.Gateway && r.Routing.replacesProvider()); err != nil {
+		if err := plan.providerRules(ctx, p.XrayJSON, r.assetDir(), false); err != nil {
+			if errors.Is(err, ErrProviderDNS) {
+				return nil, err
+			}
+			if errors.Is(err, ErrProfile) {
+				return nil, errNativeRules
+			}
 			return nil, err
 		}
 	}
 	if r.Gateway && provider {
 		if plan.skipped > 0 {
-			return nil, ErrProfile
+			// A temporary DNS failure must not permanently stop reconnects.
+			if plan.skipped == plan.unresolved {
+				return nil, ErrAddress
+			}
+			return nil, errNativeSkipped
 		}
-		if e := plan.loadPolicy(p.XrayJSON); e != nil {
-			return nil, e
+		if plan.loadPolicy(p.XrayJSON) != nil {
+			return nil, errNativeBalance
 		}
 	}
 	return plan, nil
@@ -162,7 +335,7 @@ func xInbound(port int, tag string, auth *lane) object {
 	}
 	return object{"tag": tag, "protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": s}
 }
-func (r Runner) launchXray(ctx context.Context, cfg object, expires int64) (*process, error) {
+func (r Runner) launchXray(startup, lifetime context.Context, cfg object, expires int64) (*process, error) {
 	data, e := json.Marshal(cfg)
 	if e != nil || len(data) > 8<<20 {
 		return nil, ErrProfile
@@ -171,7 +344,10 @@ func (r Runner) launchXray(ctx context.Context, cfg object, expires int64) (*pro
 	if e != nil {
 		return nil, ErrXray
 	}
-	proc, e := runProcess(ctx, dir, r.executable, []string{"run", "-format", "json", "-config", "stdin:"}, data, expires, nil, r.assetDir())
+	proc, e := runProcess(startup, lifetime, dir, r.executable, []string{"run", "-format", "json", "-config", "stdin:"}, data, expires, nil, r.assetDir())
+	if errors.Is(e, ErrMemory) {
+		return nil, ErrMemory
+	}
 	if e != nil {
 		return nil, ErrXray
 	}
@@ -189,6 +365,17 @@ func nativeCacheKey(out object) nativeKey {
 	}
 	b, _ := json.Marshal(c)
 	return sha256.Sum256(b)
+}
+
+// Router checks target pinned VLESS exits through dedicated authenticated
+// listeners. There is no LAN traffic here. Do not initialize a second copy
+// of the provider's rules, DNS or unrelated exits just to rank candidates.
+func (p *nativePlan) checkConfig(gateway bool, pending, ins, rules []object) object {
+	if gateway {
+		sample := nativePlan{domainStrategy: "AsIs", outs: pending}
+		return sample.config(ins, rules, "deny")
+	}
+	return p.config(ins, rules, "deny")
 }
 
 // One ephemeral, authenticated inbound per distinct outbound. The first
@@ -211,8 +398,9 @@ func (r Runner) measureNative(ctx context.Context, p *nativePlan, cache map[nati
 			c.ln.Close()
 		}
 	}()
-	var ins, rules []object
+	var pending, ins, rules []object
 	keys := map[nativeKey]int{}
+	byExit := make([]nativeKey, len(p.outs))
 	for i, out := range p.outs {
 		if out == nil {
 			if p.eligibleExit(primary, i) {
@@ -221,6 +409,7 @@ func (r Runner) measureNative(ctx context.Context, p *nativePlan, cache map[nati
 			continue
 		}
 		key := nativeCacheKey(out)
+		byExit[i] = key
 		if _, ok := cache[key]; ok {
 			continue
 		}
@@ -235,16 +424,19 @@ func (r Runner) measureNative(ctx context.Context, p *nativePlan, cache map[nati
 		}
 		account := lane{subs.ID(), subs.ID()}
 		tag := fmt.Sprint("check-", i)
+		if r.Gateway {
+			pending = append(pending, out)
+		}
 		ins = append(ins, xInbound(ln.Addr().(*net.TCPAddr).Port, tag, &account))
 		rules = append(rules, object{"type": "field", "inboundTag": []string{tag}, "outboundTag": out["tag"]})
 		checks = append(checks, check{primary: p.eligibleExit(primary, i), ln: ln, endpoint: p.endpoints[i], login: account, key: key, result: Result{Problem: Timeout}})
 	}
 	if len(checks) > 0 {
-		cfg := p.config(ins, rules, "deny")
+		cfg := p.checkConfig(r.Gateway, pending, ins, rules)
 		for _, c := range checks {
 			c.ln.Close()
 		}
-		proc, e := r.launchXray(ctx, cfg, 0)
+		proc, e := r.launchXray(ctx, ctx, cfg, 0)
 		if e != nil {
 			return v, e
 		}
@@ -254,7 +446,7 @@ func (r Runner) measureNative(ctx context.Context, p *nativePlan, cache map[nati
 		}
 		limit := workers
 		if r.Gateway {
-			limit = Resources().Workers
+			limit = LaunchLimits().Workers
 		}
 		measure := func(i int) {
 			if r.Gateway && len(checks) > 1 {
@@ -295,7 +487,7 @@ func (r Runner) measureNative(ctx context.Context, p *nativePlan, cache map[nati
 		if out == nil {
 			continue
 		}
-		res := cache[nativeCacheKey(out)]
+		res := cache[byExit[i]]
 		if res.Accessible() {
 			p.timings[i] = res.MS
 		}
@@ -334,9 +526,25 @@ func (r Runner) WithBatchCache() Runner {
 	r.nativeCache = map[nativeKey]Result{}
 	return r
 }
+
+// A router resource failure is shared by the entire batch. Splitting the
+// batch cannot repair it and would mark healthy profiles as malformed.
+func stopNativeBatch(err error) bool {
+	return errors.Is(err, ErrMemory) || errors.Is(err, ErrPort) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (r Runner) MeasureXray(ctx context.Context, profiles []subs.Profile, nodes []subs.Node, provider bool) (map[string]NativeSample, error) {
 	if !r.Installed() {
 		return nil, ErrXray
+	}
+	width := batchSize
+	if r.Gateway {
+		limits := LaunchLimits()
+		if limits.Low {
+			return nil, ErrMemory
+		}
+		r.concurrency, width = limits.Workers, limits.Batch
 	}
 	cache := r.nativeCache
 	if cache == nil {
@@ -354,7 +562,7 @@ func (r Runner) MeasureXray(ctx context.Context, profiles []subs.Profile, nodes 
 		// Only combine pure VPN plans. Provider rules and DNS stay isolated.
 		// On rejection, retry by profile to isolate malformed configurations.
 		if len(queue) > 1 && len(batch.outs) > 0 {
-			if _, err := r.measureNative(ctx, batch, cache); err == ErrPort {
+			if _, err := r.measureNative(ctx, batch, cache); stopNativeBatch(err) {
 				return err
 			}
 		}
@@ -363,7 +571,7 @@ func (r Runner) MeasureXray(ctx context.Context, profiles []subs.Profile, nodes 
 				return ctx.Err()
 			}
 			v, err := r.measureNative(ctx, item.plan, cache)
-			if err == ErrPort {
+			if stopNativeBatch(err) {
 				return err
 			}
 			if err != nil {
@@ -382,10 +590,23 @@ func (r Runner) MeasureXray(ctx context.Context, profiles []subs.Profile, nodes 
 		}
 		plan, e := r.nativePlan(ctx, profile, nodes, provider)
 		if e != nil {
-			out[profile.ID] = NativeSample{Result: Result{Problem: Invalid}}
+			problem := Invalid
+			switch {
+			case errors.Is(e, ErrProviderDNS), errors.Is(e, ErrProviderResolver):
+				if len(profiles) == 1 {
+					return nil, e
+				}
+				problem = "providerDNS"
+				if errors.Is(e, ErrProviderResolver) {
+					problem = "providerResolver"
+				}
+			case errors.Is(e, ErrAddress):
+				problem = Resolve
+			}
+			out[profile.ID] = NativeSample{Result: Result{Problem: problem}}
 			continue
 		}
-		if len(queue) > 0 && (len(queue) >= batchSize || len(batch.outs)+len(plan.outs) > batchSize) {
+		if len(queue) > 0 && (len(queue) >= width || len(batch.outs)+len(plan.outs) > width) {
 			if e := flush(); e != nil {
 				return nil, e
 			}
@@ -436,59 +657,52 @@ func xCheckRule(target, tag string) (object, error) {
 	}
 	return rule, nil
 }
+
+// Scoped TProxy never installs arbitrary provider prefixes into the kernel.
+// Only the confirmed regional list is eligible for the scoped fast path.
+func (r Runner) StartTProxy(ctx context.Context, profile subs.Profile, nodes []subs.Node, port int, expires int64) (Session, Result, string, error) {
+	if !r.Gateway || r.LocalOnly || r.phoneTUN {
+		return nil, Result{}, "", ErrCore
+	}
+	r.scopedTProxy = true
+	return r.StartXray(ctx, profile, nodes, true, port, expires)
+}
+
 func (r Runner) StartXray(ctx context.Context, profile subs.Profile, nodes []subs.Node, provider bool, port int, expires int64) (Session, Result, string, error) {
 	if err := r.Routing.Validate(); err != nil {
 		return nil, Result{}, "", err
+	}
+	if r.Gateway {
+		limits := LaunchLimits()
+		if limits.Low {
+			return nil, Result{}, "", ErrMemory
+		}
+		r.concurrency = limits.Workers
+	}
+	if profile.Pinned == "" {
+		if len(profile.Members) != 1 {
+			return nil, Result{}, "", errNativeExits
+		}
+		i := profile.Members[0]
+		if i < 0 || i >= len(nodes) || nodes[i].Name == "" {
+			return nil, Result{}, "", errNativeExits
+		}
+		profile.Pinned = nodes[i].Name
+	}
+	if r.ExcludeExit != "" {
+		return nil, Result{}, "", ErrExitPolicy
 	}
 	p, e := r.nativePlan(ctx, profile, nodes, provider)
 	if e != nil {
 		return nil, Result{}, "", e
 	}
-	if e := p.excludeExit(r.ExcludeExit); e != nil {
-		return nil, Result{Problem: Failed}, "", e
+	if ctx.Err() != nil {
+		return nil, Result{}, "", ctx.Err()
 	}
-	cache := r.nativeCache
-	r.nativeCache = nil
-	if cache == nil || r.phoneTUN {
-		cache = map[nativeKey]Result{}
+	if expires > 0 && time.Now().Unix() >= expires {
+		return nil, Result{}, "", subs.ErrExpired
 	}
-	order := []int{0}
-	if len(p.exits) > 1 || len(p.load) > 0 {
-		v, e := r.measureNative(ctx, p, cache)
-		if e != nil {
-			return nil, Result{}, "", e
-		}
-		if !v.Accessible() {
-			return nil, v.Result, "", ErrAccess
-		}
-		order = nil
-		primary := p.tcpGroup()
-		for i := range p.exits {
-			if p.timings[i] > 0 && p.eligibleExit(primary, i) {
-				order = append(order, i)
-			}
-		}
-		sort.SliceStable(order, func(i, j int) bool { return p.timings[order[i]] < p.timings[order[j]] })
-	} else if p.outs[0] == nil {
-		return nil, Result{Problem: p.pinIssues[0]}, "", ErrAddress
-	}
-	var last Result
-	for _, i := range order[:min(len(order), 3)] {
-		if ctx.Err() != nil {
-			return nil, Result{}, "", ctx.Err()
-		}
-		if expires > 0 && time.Now().Unix() >= expires {
-			return nil, Result{}, "", subs.ErrExpired
-		}
-		session, v, name, err := r.startExit(ctx, p, i, port, expires)
-		if !errors.Is(err, ErrAccess) {
-			return session, v, name, err
-		}
-		last = v
-		delete(p.timings, i)
-		cache[nativeCacheKey(p.outs[i])] = v
-	}
-	return nil, last, "", ErrAccess
+	return r.startExit(ctx, p, 0, port, expires)
 }
 
 func (r Runner) startExit(ctx context.Context, p *nativePlan, i, port int, expires int64) (Session, Result, string, error) {
@@ -521,6 +735,14 @@ func (r Runner) startExit(ctx context.Context, p *nativePlan, i, port int, expir
 	in := xInbound(ln.Addr().(*net.TCPAddr).Port, "local-client", nil)
 	ins := []object{in}
 	if r.Gateway {
+		if !r.LocalOnly && r.Routing.CheckSelection {
+			rule, err := xCheckRule(egressURL, tag)
+			if err != nil {
+				ln.Close()
+				return nil, Result{}, "", err
+			}
+			first = append(first, rule)
+		}
 		// Health requests from localhost cannot change home traffic rules.
 		for _, v := range first {
 			v["inboundTag"] = []string{"local-client"}
@@ -530,13 +752,19 @@ func (r Runner) startExit(ctx context.Context, p *nativePlan, i, port int, expir
 				ln.Close()
 				return nil, Result{}, "", ErrTUN
 			}
-			ins = append(ins, tunInbound())
+			tun := tunInbound()
+			// Match transparentXray: only local-client has domain rules
+			// in global mode. Avoid inspecting every TUN connection.
+			if r.Routing.Mode == "global" {
+				delete(tun, "sniffing")
+			}
+			ins = append(ins, tun)
 		} else if !r.LocalOnly {
 			if !gatewayPortsFree() {
 				ln.Close()
 				return nil, Result{}, "", ErrGatewayPort
 			}
-			ins = append(ins, transparentXray(TrialPort))
+			ins = append(ins, transparentXray(TrialPort, r.Routing.Mode))
 		}
 	}
 	cfg := policy.config(ins, first, tag)
@@ -549,35 +777,53 @@ func (r Runner) startExit(ctx context.Context, p *nativePlan, i, port int, expir
 			return nil, Result{}, "", err
 		}
 		if r.phoneTUN {
-			addPhoneDNS(cfg)
+			addClientDNS(cfg, "phone-tun")
+		} else if r.scopedTProxy && !r.LocalOnly {
+			addClientDNS(cfg, "home-tproxy")
 		}
+		r.quicXray(cfg)
 	}
+	ports := r.reserveUDP(ln.Addr().(*net.TCPAddr).Port)
 	ln.Close()
 	if ctx.Err() != nil {
 		return nil, Result{}, "", ctx.Err()
 	}
-	proc, e := r.launchXray(context.Background(), cfg, expires)
+	var launched object
+	proc, ports, e := readyWithUDP(ctx, address, ports, func(start context.Context, relay udpRelays) (*process, error) {
+		config := cfg
+		if relay[0] != 0 {
+			config = relay.xray(cfg, tag)
+		}
+		// The optional UDP probe prepends a routing rule. Index exactly
+		// the configuration accepted on the final startup attempt.
+		launched = config
+		return r.launchXray(start, context.Background(), config, expires)
+	})
 	if e != nil {
+		if errors.Is(e, errRejected) {
+			e = ErrXray
+		}
 		return nil, Result{}, "", e
 	}
-	if proc.ready(ctx, address) != nil {
-		proc.Stop()
-		return nil, Result{}, "", ErrXray
-	}
-	session := &localSession{process: proc, runner: r, address: address, endpoint: remote}
+	proc.region = policy.region
+	session := &localSession{egressPin: r.Gateway && !r.LocalOnly && r.Routing.CheckSelection, udp: ports, process: proc, runner: r.sessionRunner(address, proc.mihomo), address: address, endpoint: remote}
 	if r.phoneTUN && !waitTUN(ctx, session) {
 		session.Stop()
 		return nil, Result{}, "", ErrTUN
 	}
-	// The provider's direct IP offload cannot supersede a user override.
-	if r.Gateway && !r.LocalOnly && (r.Routing.Mode == "" || r.Routing.Mode == "provider") {
+	// Only the legacy unscoped path consumes this optional provider table.
+	if r.Gateway && !r.LocalOnly && !r.phoneTUN && !r.scopedTProxy && (r.Routing.Mode == "" || r.Routing.Mode == "provider") {
 		session.directTCP = p.directTCP()
 	}
-	result := session.Check(ctx)
+	result := r.checkLaunch(ctx, session, false)
 	result.Omitted = p.skipped
 	if ctx.Err() != nil || !result.Accessible() || !session.Alive() {
 		session.Stop()
 		return nil, result, "", ErrAccess
+	}
+	if r.Gateway && !r.LocalOnly {
+		session.routes = indexXrayRoutes(launched, r.assetDir())
+		session.profileDNS = cfg["dns"] != nil
 	}
 	return session, result, preferred, nil
 }

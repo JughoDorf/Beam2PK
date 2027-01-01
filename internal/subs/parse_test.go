@@ -24,9 +24,20 @@ func TestFormats(t *testing.T) {
 		t.Fatal("yaml", e)
 	}
 	const base = `{"remarks":"Multi","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"unit.invalid","port":443,"users":[{"id":"` + uuid + `"}]},{"address":"other.invalid","port":443,"users":[{"id":"` + uuid + `"}]}]}},{"protocol":"freedom"}]}`
-	x, e := Parse([]byte("[" + base + "," + base + "]"))
-	if e != nil || len(x.Profiles) != 2 || len(x.Nodes) != 2 || len(x.Profiles[0].Members) != 2 || x.Profiles[0].Name == x.Profiles[1].Name {
-		t.Fatal("json", e)
+	// Matching labels and exits alone do not make two policies identical.
+	second := strings.Replace(base, `"outbounds":`, `"dns":{"servers":["1.1.1.1"]},"outbounds":`, 1)
+	x, e := Parse([]byte("[" + base + "," + base + "," + second + "]"))
+	if e != nil || len(x.Profiles) != 2 || len(x.Nodes) != 2 || x.Duplicates != 1 || x.Skipped != 0 {
+		t.Fatalf("json: profiles=%d nodes=%d duplicates=%d skipped=%d err=%v", len(x.Profiles), len(x.Nodes), x.Duplicates, x.Skipped, e)
+	}
+	if x.Profiles[0].Name == x.Profiles[1].Name || x.Profiles[0].ID == x.Profiles[1].ID || x.Selected != "" || x.Member != 0 {
+		t.Fatal("ambiguous or automatically selected profile")
+	}
+	for i, want := range []string{base, second} {
+		p := x.Profiles[i]
+		if len(p.Members) != 2 || p.Members[0] != 0 || p.Members[1] != 1 || string(p.XrayJSON) != want {
+			t.Fatalf("wrong policy or member order in JSON profile %d", i)
+		}
 	}
 }
 func TestProvider(t *testing.T) {

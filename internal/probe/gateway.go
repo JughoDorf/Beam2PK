@@ -18,15 +18,24 @@ const controllerAddress = "127.0.0.1:9090"
 
 var ErrGatewayPort = errors.New("Локальный порт 9090 или 17892 занят. Другие службы оставлены без изменений.")
 
-func gatewayPortsFree() bool {
-	addr := "127.0.0.1:" + strconv.Itoa(TrialPort)
-	for _, port := range []string{addr, controllerAddress} {
-		l, e := net.Listen("tcp4", port)
-		if e != nil {
-			return false
-		}
-		l.Close()
+func gatewayPortsFree() bool { return controllerFree() && transparentPortsFree() }
+
+func controllerFree() bool {
+	l, err := net.Listen("tcp4", controllerAddress)
+	if err != nil {
+		return false
 	}
+	l.Close()
+	return true
+}
+
+func transparentPortsFree() bool {
+	addr := "127.0.0.1:" + strconv.Itoa(TrialPort)
+	l, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return false
+	}
+	l.Close()
 	u, e := net.ListenPacket("udp4", addr)
 	if e != nil {
 		return false
@@ -46,12 +55,15 @@ func configureFallback(cfg map[string]any, addr, target string) string {
 		{"name": "AUTO_OUT", "type": "fallback", "lazy": true, "url": target, "interval": 180, "timeout": 3000, "proxies": []string{"PROXY", "DIRECT"}},
 	}
 	rules := cfg["rules"].([]string)
-	rules[len(rules)-1] = "MATCH,AUTO_OUT"
+	if rules[len(rules)-1] == "MATCH,selected-vless" {
+		rules[len(rules)-1] = "MATCH,AUTO_OUT"
+	}
 	return secret
 }
 
 type GatewaySession interface {
 	Session
+	CheckHealth(context.Context) Result
 	Path(context.Context) (string, error)
 	Done() <-chan struct{}
 }
@@ -62,23 +74,10 @@ func (s *localSession) Path(ctx context.Context) (string, error) {
 		return "", ErrCore
 	}
 	if s.runner.phoneTUN {
-		if s.mihomo || !TUNUp() {
+		if !tunReady(s.mihomo) {
 			return "", ErrTUN
 		}
-		return "PROXY", nil
-	}
-	// Never open a connection to TPROXY itself: verify both local binds.
-	addr := "127.0.0.1:" + strconv.Itoa(TrialPort)
-	if l, e := net.Listen("tcp4", addr); e == nil {
-		l.Close()
-		return "", ErrCore
-	} else if !errors.Is(e, syscall.EADDRINUSE) {
-		return "", ErrCore
-	}
-	if u, e := net.ListenPacket("udp4", addr); e == nil {
-		u.Close()
-		return "", ErrCore
-	} else if !errors.Is(e, syscall.EADDRINUSE) {
+	} else if !transparentBound("127.0.0.1:" + strconv.Itoa(TrialPort)) {
 		return "", ErrCore
 	}
 	if !s.mihomo {
@@ -86,6 +85,30 @@ func (s *localSession) Path(ctx context.Context) (string, error) {
 	} // Xray has no Clash controller. Check() verifies the pinned outbound over SOCKS.
 	return controllerPath(ctx, controllerAddress, s.controllerKey)
 }
+
+// Never issue a proxy greeting to the transparent listener. Only check
+// the TCP and UDP binds which were free before launch.
+func transparentBound(addr string) bool {
+	if l, e := net.Listen("tcp4", addr); e == nil {
+		l.Close()
+		return false
+	} else if !errors.Is(e, syscall.EADDRINUSE) {
+		return false
+	}
+	u, err := net.ListenPacket("udp4", addr)
+	if err == nil {
+		u.Close()
+	}
+	return errors.Is(err, syscall.EADDRINUSE)
+}
+
+// Reuse only the client configuration. Each call opens a fresh loopback
+// connection and supplies the current process's key on its own request.
+var controllerTransport = &http.Transport{
+	DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 8192,
+	ReadBufferSize: 1024, WriteBufferSize: 512,
+}
+
 func controllerPath(ctx context.Context, addr, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
@@ -94,9 +117,7 @@ func controllerPath(ctx context.Context, addr, key string) (string, error) {
 		return "", ErrCore
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	transport := http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 8192}
-	defer transport.CloseIdleConnections()
-	res, e := transport.RoundTrip(req)
+	res, e := controllerTransport.RoundTrip(req)
 	if e != nil {
 		return "", ErrCore
 	}

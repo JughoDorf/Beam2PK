@@ -23,6 +23,7 @@ func TestLive(t *testing.T) {
 		return s
 	}
 	s := fixture()
+	s.Selected, s.Member = s.Profiles[0].ID, 1
 	if err := s.Stage(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -39,16 +40,19 @@ func TestLive(t *testing.T) {
 		t.Fatal(e)
 	}
 	id := s.Profiles[0].ID
-	if r := a.recent(&s, id); r.MS != 34 || r.Passed != 2 || calls != 1 {
+	if r := a.recent(&s, id); r.MS != 78 || r.Passed != 1 || calls != 1 || a.live[s.Profiles[1].ID].MS != 34 {
 		t.Fatal(r, calls)
 	}
-	a.run = func(context.Context, []subs.Node) ([]probe.Result, error) {
-		return []probe.Result{{Problem: probe.Timeout}, {Problem: probe.Resolve}}, nil
+	a.run = func(_ context.Context, nodes []subs.Node) ([]probe.Result, error) {
+		if len(nodes) != 1 || nodes[0].Host != "unit.invalid" {
+			t.Fatal("measured an unselected group member")
+		}
+		return []probe.Result{{Problem: probe.Timeout}}, nil
 	}
 	if _, _, e := a.measure(ctx, &s, id); e != nil {
 		t.Fatal(e)
 	}
-	if r := a.recent(&s, id); r.Problem != "mixed" || r.MS != 0 || r.Issues[probe.Timeout] != 1 || r.Issues[probe.Resolve] != 1 {
+	if r := a.recent(&s, id); r.Problem != probe.Timeout || r.MS != 0 || r.Issues[probe.Timeout] != 1 || len(r.Issues) != 1 {
 		t.Fatal("failure breakdown")
 	}
 	tmp := a.live[id]

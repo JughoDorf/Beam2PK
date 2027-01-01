@@ -45,6 +45,16 @@ func TestGeoIsolation(t *testing.T) {
 		t.Fatal("cross subscription leak")
 	}
 	file := filepath.Join(r.assetDir(), "geosite.dat")
+	router := ProfileRunner(false)
+	router.Routing.Mode = "provider"
+	selected, err := router.WithProfileGeo(base, id, true)
+	if err != nil || selected.assetDir() != r.assetDir() || selected.executable != router.executable || !selected.Gateway || selected.Routing.Mode != "provider" {
+		t.Fatal("lost router settings or profile geo pair", err)
+	}
+	selected.Routing.Mode = "ru"
+	if ru, err := selected.WithProfileGeo(base, id, true); err != nil || ru.HasProviderGeo() {
+		t.Fatal("regional mode inherited unrelated geo files", err)
+	}
 	if e = os.WriteFile(file, []byte{10, 90, 10, 2, 'R', 'U'}, 0600); e != nil {
 		t.Fatal(e)
 	}

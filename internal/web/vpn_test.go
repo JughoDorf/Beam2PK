@@ -2,8 +2,12 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,20 +16,73 @@ import (
 	"beam2pk/internal/subs"
 )
 
+func TestInstallerChecksSavedCapture(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckStoredCapture(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		raw  string
+		safe bool
+	}{
+		{`{"route":"DIRECT"}`, true}, {`{"route":"INACTIVE"}`, true},
+		{`{"route":"UNKNOWN"}`, false}, {`{"route":"VPN"}`, false},
+		{`{}`, false}, {`{"route":`, false}, {strings.Repeat(" ", 8193), false},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(test.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckStoredCapture(dir); (err == nil) != test.safe {
+			t.Errorf("saved state length %d, want safe=%v, got %v", len(test.raw), test.safe, err)
+		}
+	}
+}
+
 type fakeForward struct {
 	closed bool
 	count  int
 }
 
-func (l *fakeForward) Valid() bool                      { return !l.closed }
-func (l *fakeForward) Renew() error                     { l.count++; return nil }
-func (l *fakeForward) Close() error                     { l.closed = true; return nil }
-func (l *fakeForward) Counters() (uint64, uint64, bool) { return 1, 2, true }
+func (l *fakeForward) Valid() bool                          { return !l.closed }
+func (l *fakeForward) Renew() error                         { l.count++; return nil }
+func (l *fakeForward) Close() error                         { l.closed = true; return nil }
+func (l *fakeForward) LastCounters() (uint64, uint64, bool) { return 1, 2, true }
+
+func TestCheckedCaptureHandlesPartialFailure(t *testing.T) {
+	v := &homeVPN{capture: func(context.Context) (forwarding, error) {
+		var absent *keenetic.Forward
+		return absent, keenetic.ErrConflict
+	}}
+	if link, err := v.checkedCapture(t.Context()); link != nil || err != keenetic.ErrConflict {
+		t.Fatal("typed nil not handled", err)
+	}
+	partial := &fakeForward{}
+	v.capture = func(context.Context) (forwarding, error) { return partial, keenetic.ErrHooks }
+	if link, err := v.checkedCapture(t.Context()); link != nil || err != keenetic.ErrHooks || !partial.closed {
+		t.Fatal("partial gate retained", err)
+	}
+}
 
 type fakeJobs struct{ closed bool }
 
-func (j *fakeJobs) Alive() bool { return !j.closed }
-func (j *fakeJobs) Close()      { j.closed = true }
+func (j *fakeJobs) Alive() bool           { return !j.closed }
+func (j *fakeJobs) Close()                { j.closed = true }
+func (j *fakeJobs) Done() <-chan struct{} { return nil }
+
+type exitingJobs struct {
+	fakeJobs
+	done chan struct{}
+}
+
+func (j *exitingJobs) Done() <-chan struct{} { return j.done }
+func (j *exitingJobs) Alive() bool {
+	select {
+	case <-j.done:
+		return false
+	default:
+		return j.fakeJobs.Alive()
+	}
+}
 
 type fakeGateway struct {
 	done  chan struct{}
@@ -52,8 +109,141 @@ func (g *fakeGateway) Check(context.Context) probe.Result {
 	}
 	return probe.Result{Problem: probe.Timeout}
 }
-func (g *fakeGateway) Path(context.Context) (string, error) { return g.path, nil }
-func (g *fakeGateway) Done() <-chan struct{}                { return g.done }
+func (g *fakeGateway) CheckHealth(ctx context.Context) probe.Result { return g.Check(ctx) }
+func (g *fakeGateway) Path(context.Context) (string, error)         { return g.path, nil }
+func (g *fakeGateway) Done() <-chan struct{}                        { return g.done }
+
+func TestCronExitReleasesGatewayWithoutBrowserOrTick(t *testing.T) {
+	for _, mode := range []string{"tproxy", "tun"} {
+		t.Run(mode, func(t *testing.T) {
+			a := autoFixture(t)
+			s := a.lib.Current()
+			jobs := &exitingJobs{done: make(chan struct{})}
+			link := &fakeForward{}
+			core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+			v := &homeVPN{jobs: jobs, subscription: s.ID, profile: s.Selected, reconnect: true,
+				network: &networkOptions{Mode: mode, Scope: "home", Reconnect: true},
+				capture: func(context.Context) (forwarding, error) { return link, nil }}
+			a.mu.Lock()
+			a.conn = connection{core: core}
+			_, _, err := a.activateGateway(t.Context(), s, core, v, false, false)
+			a.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(jobs.done)
+			select {
+			case <-core.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("orphaned gateway after scheduler exit")
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if !jobs.closed || !link.closed || link.count != 0 || a.vpn != nil || a.conn.core != nil ||
+				!strings.Contains(a.conn.message, "Планировщик") {
+				t.Fatal("unexpected renewal, retained gateway or missing reason")
+			}
+		})
+	}
+}
+
+type observedJobs struct {
+	exitingJobs
+	stopped chan struct{}
+}
+
+func (j *observedJobs) Close() {
+	j.exitingJobs.Close()
+	close(j.stopped)
+}
+
+func TestTProxySimultaneousExit(t *testing.T) {
+	a := autoFixture(t)
+	s := a.lib.Current()
+	jobs := &observedJobs{exitingJobs: exitingJobs{done: make(chan struct{})}, stopped: make(chan struct{})}
+	link := &fakeForward{}
+	core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+	v := &homeVPN{jobs: jobs, subscription: s.ID, profile: s.Selected, reconnect: true,
+		network: &networkOptions{Mode: "tproxy", Scope: "home", Reconnect: true},
+		capture: func(context.Context) (forwarding, error) { return link, nil }}
+	a.mu.Lock()
+	a.conn = connection{core: core}
+	_, _, err := a.activateGateway(t.Context(), s, core, v, false, false)
+	// Both exits occur before the handler can acquire the application lock.
+	core.Stop()
+	close(jobs.done)
+	a.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-jobs.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dead scheduler retained")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.vpn != nil || a.conn.core != nil || !link.closed || link.count != 0 || !v.retryAt.IsZero() {
+		t.Fatal("interception or reconnect survived simultaneous exit")
+	}
+}
+
+func TestCronExitDuringChecksDoesNotRenew(t *testing.T) {
+	a := autoFixture(t)
+	link, jobs := &fakeForward{}, &fakeJobs{}
+	core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+	a.conn = connection{core: core}
+	v := &homeVPN{link: link, jobs: jobs, network: &networkOptions{Mode: "tproxy", Scope: "home"}, reconnect: true}
+	a.vpn = v
+	v.direct = func(context.Context) bool {
+		jobs.Close()
+		return true
+	}
+	a.checkHome(t.Context(), v, false)
+	if !link.closed || link.count != 0 || a.vpn != nil || core.Alive() {
+		t.Fatal("renewal without a scheduler")
+	}
+}
+
+func TestClosingTabDuringHomeRecheck(t *testing.T) {
+	for _, healthy := range []bool{true, false} {
+		a := autoFixture(t)
+		s := a.lib.Current()
+		link, jobs := &fakeForward{}, &fakeJobs{}
+		core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+		a.conn = connection{core: core, since: 123, best: "verified"}
+		ctx, closeTab := context.WithCancel(t.Context())
+		defer closeTab()
+		v := &homeVPN{network: &networkOptions{Mode: "tun", Scope: "home", Reconnect: true}, reconnect: true,
+			link: link, jobs: jobs, subscription: s.ID, profile: s.Selected}
+		a.vpn = v
+		v.direct = func(check context.Context) bool {
+			closeTab()
+			_, bounded := check.Deadline()
+			return healthy && bounded && check.Err() == nil
+		}
+		body, err := json.Marshal(command{Action: "recheck", ID: s.Selected, Revision: a.lib.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(ctx, "POST", "/api/action", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Beam2PK", "1")
+		w := httptest.NewRecorder()
+		a.panel(w, req)
+		if w.Code != 200 || ctx.Err() == nil {
+			t.Fatal("request did not reach gateway", w.Code)
+		}
+		if healthy {
+			if link.closed || link.count != 1 || !core.Alive() || a.conn.since != 123 || v.link != link {
+				t.Fatal("browser cancellation stopped working VPN")
+			}
+		} else if !link.closed || core.Alive() || v.link != nil || v.retryAt.IsZero() {
+			t.Fatal("real WAN failure did not fail open")
+		}
+		a.stop("")
+	}
+}
 
 func TestDeviceTUNFailOpen(t *testing.T) {
 	for _, failure := range []string{"exit", "wan", "core", "cron", "stop", "expired"} {

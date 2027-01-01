@@ -21,30 +21,49 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-func main() {
-	root, e := os.UserConfigDir()
-	if e != nil {
-		log.Fatal("Не найден каталог настроек")
+// A USB service can start before the main bridge gets its address. Limit
+// the wait to startup. CLI operations always return the first error.
+func openAdapter(newAdapter func() (*keenetic.Trial, error), homeServer bool, sleep func(time.Duration)) (*keenetic.Trial, error) {
+	adapter, err := newAdapter()
+	if homeServer {
+		for _, delay := range [...]time.Duration{1, 2, 4, 8, 15, 30, 30, 30} {
+			// A wrapped conflict can be a permanent incompatibility (IPv6).
+			// Only the bare bridge-not-ready result warrants another wait.
+			if err != keenetic.ErrConflict {
+				break
+			}
+			sleep(delay * time.Second)
+			adapter, err = newAdapter()
+		}
 	}
+	return adapter, err
+}
+
+func main() {
 	addr := flag.String("listen", "127.0.0.1:8088", "Loopback address")
-	dir := flag.String("data-dir", filepath.Join(root, "Beam2PK", "pc"), "Local data directory")
-	serve := flag.Bool("serve", true, "Start local web panel")
-	proxyPort := flag.Int("proxy-port", web.DefaultProxyPort, "Local HTTP and SOCKS5 port (1024 to 65535)")
-	local := flag.Bool("router-local", false, "Router loopback only, no TPROXY, no LAN trial")
+	dir := flag.String("data-dir", "", "Router data directory")
+	serve := flag.Bool("serve", true, "Serve the router panel with --router-lab or --router-local")
+	proxyPort := flag.Int("proxy-port", web.DefaultProxyPort, "Internal loopback port for checks (1024 to 65535)")
+	local := flag.Bool("router-local", false, "Router diagnostics only, no LAN interception")
 	localCheck := flag.Bool("check-local", false, "Check router core on loopback only, no subscriptions or firewall")
 	trial := flag.Bool("router-lab", false, "Enable protected home VPN and optional 35-second br0 trial on Keenetic")
 	profiles := flag.Bool("profile-routing", true, "Use subscription routing on the home network")
 	self := flag.Bool("check-lab", false, "Check lab with no LAN capture")
+	safeUpdate := flag.Bool("check-update-state", false, "Installer only: check saved VPN cleanup state")
+	idleUpdate := flag.Bool("check-live-idle", false, "Installer only: require an idle running router panel")
 	home := flag.Bool("home-https", false, "Enable authenticated HTTPS on the home bridge in addition to loopback")
 	initHome := flag.Bool("init-https", false, "Initialize HTTPS once from a password supplied on stdin")
 	confirmPass := flag.Bool("confirm-password", false, "Prompt twice on hidden stdin during --init-https")
 	watch := flag.Bool("watchdog", false, "One-shot home VPN safety check")
+	event := flag.Bool("firewall-event", false, "Notify a running TUN of a firewall reload")
+	syncEvent := flag.Bool("firewall-sync", false, "Wait for bounded TUN reconciliation on a firewall reload")
 	sock := flag.String("watch-socket", "", "Private control socket for cron")
 	checkWatch := flag.Bool("check-watchdog", false, "Test private cron without traffic capture")
 	off := flag.Bool("vpn-off", false, "Stop the home VPN using the local panel")
@@ -58,13 +77,40 @@ func main() {
 		engine = name
 		return nil
 	})
-	latest := flag.String("latest-release", "", "Installer only: check the signed stable release")
+	var latest string
+	if update.InstallerEnabled() {
+		flag.StringVar(&latest, "latest-release", "", "Installer only: check the signed stable release")
+	}
 	flag.Parse()
-	if *latest != "" {
+	if *idleUpdate {
+		if len(os.Args) != 2 || !checkLiveIdle() {
+			log.Fatal("VPN работает, ожидает восстановления или состояние не подтверждено. Обновление отменено.")
+		}
+		return
+	}
+	if *safeUpdate {
+		if *dir == "" || flag.NArg() != 0 || web.CheckStoredCapture(*dir) != nil {
+			log.Fatal("Очистка временных правил не подтверждена.")
+		}
+		return
+	}
+	if *syncEvent {
+		if len(os.Args) != 3 || *sock == "" || watchdog.SyncFirewall(*sock) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if *event {
+		if len(os.Args) != 3 || *sock == "" || watchdog.NotifyFirewall(*sock) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if latest != "" {
 		if len(os.Args) != 2 || flag.NArg() != 0 {
 			log.Fatal("Используйте установщик Beam2PK")
 		}
-		release, err := update.LatestRelease(*latest)
+		release, err := update.LatestRelease(latest)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -81,7 +127,7 @@ func main() {
 		return
 	}
 	if *firewall || *down {
-		if (*firewall && *down) || keenetic.ShareFirewall(*dir, *down) != nil {
+		if (*firewall && *down) || *dir == "" || keenetic.ShareFirewall(*dir, *down) != nil {
 			os.Exit(1)
 		}
 		return
@@ -120,58 +166,52 @@ func main() {
 	if (*home || *initHome) && (!*trial && !*local || *localCheck || *self || *home && *initHome) {
 		log.Fatal("Выберите режим роутера для HTTPS")
 	}
+	if runtime.GOOS != "linux" || !(*trial || *self || *local || *localCheck) {
+		log.Fatal("Панель запускается на роутере с Entware через start-lab.sh. Для диагностики используйте start-local.sh.")
+	}
 	var adapter *keenetic.Trial
 	if (*local || *localCheck) && (*trial || *self) {
 		log.Fatal("Выберите один режим роутера")
 	}
-	if *trial || *self || *local || *localCheck {
-		if host != "127.0.0.1" || *proxyPort == probe.TrialPort || *dir == filepath.Join(root, "Beam2PK", "pc") {
-			log.Fatal("Нужен отдельный каталог теста и IPv4 loopback")
+	if host != "127.0.0.1" || *proxyPort == probe.TrialPort || *dir == "" {
+		log.Fatal("Укажите каталог данных роутера и локальный IPv4-адрес 127.0.0.1")
+	}
+	if *local || *localCheck {
+		adapter = keenetic.Local()
+	} else {
+		newAdapter := keenetic.New
+		if *trial && *profiles && (*home || *initHome) && !*self {
+			newAdapter = keenetic.NewPanel
 		}
-		if *local || *localCheck {
-			adapter = keenetic.Local()
-		} else {
-			adapter, err = keenetic.New()
-			// Entware can start before br0 receives its address. Bound the
-			// foreground wait to the real home server, never the setup CLI.
-			if *home && *trial {
-				for _, seconds := range []int{1, 2, 4, 8, 15} {
-					if err == nil {
-						break
-					}
-					time.Sleep(time.Duration(seconds) * time.Second)
-					adapter, err = keenetic.New()
-				}
-			}
-		}
-		if err != nil {
+		adapter, err = openAdapter(newAdapter, *home && *trial, time.Sleep)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	if (*trial || *self) && *profiles {
+		adapter.UseProfiles()
+	}
+	if *self || *localCheck {
+		ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+		defer cancel()
+		if err := adapter.BeforeStart(); err != nil {
 			log.Fatal(err)
 		}
-		if (*trial || *self) && *profiles {
-			adapter.UseProfiles()
+		runner := probe.GatewayRunner()
+		runner.LocalOnly = adapter.LocalOnly()
+		if err := runner.TrialSelfTest(ctx); err != nil {
+			log.Fatal(err)
 		}
-		if *self || *localCheck {
-			ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
-			defer cancel()
-			if err := adapter.BeforeStart(); err != nil {
-				log.Fatal(err)
-			}
-			runner := probe.GatewayRunner()
-			runner.LocalOnly = adapter.LocalOnly()
-			if err := runner.TrialSelfTest(ctx); err != nil {
-				log.Fatal(err)
-			}
-			if adapter.LocalOnly() {
-				log.Println("Mihomo loopback OK")
-				return
-			}
-			log.Println("Mihomo loopback TCP/UDP OK")
-			if err := adapter.Dry(ctx); err != nil {
-				log.Fatal(err)
-			}
-			log.Println("Detached firewall checks OK")
+		if adapter.LocalOnly() {
+			log.Println("Mihomo loopback OK")
 			return
 		}
+		log.Println("Mihomo loopback TCP/UDP OK")
+		if err := adapter.Dry(ctx); err != nil {
+			log.Fatal(err)
+		}
+		log.Println("Detached firewall checks OK")
+		return
 	}
 	if *initHome {
 		prefix, e := keenetic.HomeIPv4()
@@ -210,10 +250,8 @@ func main() {
 	if err != nil {
 		log.Fatal("Не удалось открыть хранилище")
 	}
-	if adapter != nil {
-		if err := h.EnableTrial(adapter); err != nil {
-			log.Fatal(err)
-		}
+	if err := h.EnableTrial(adapter); err != nil {
+		log.Fatal(err)
 	}
 	srv := http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 105 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	log.Printf("Beam2PK %s   http://%s/", web.Version, ln.Addr())
@@ -226,23 +264,44 @@ func main() {
 		if shareErr != nil {
 			log.Print(shareErr)
 		}
-		err = startHome(ctx, *dir, *addr, h)
-		// Routers without an RTC may need NTP after cold boot. Do not
-		// bypass TLS validation or enable interception while waiting.
-		for _, seconds := range []int{1, 2, 4, 8, 15, 30} {
-			if !errors.Is(err, web.ErrEarlyClock) {
-				break
+		openHome := func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Duration(seconds) * time.Second):
-				err = startHome(ctx, *dir, *addr, h)
+			return startHome(ctx, *dir, *addr, h)
+		}
+		resume := *trial && *profiles && shareErr == nil
+		err = openHome()
+		// With a saved run, start serving the local emergency stop now.
+		// Otherwise retain the bounded startup grace period. Entware's
+		// cron may itself become available during that interval.
+		waiting := false
+		if resume && errors.Is(err, web.ErrEarlyClock) {
+			waiting = h.WaitForHomeClock(err, openHome) == nil
+		}
+		if !waiting && errors.Is(err, web.ErrEarlyClock) {
+			for _, seconds := range []int{1, 2, 4, 8, 15, 30} {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Duration(seconds) * time.Second):
+					err = openHome()
+				}
+				if !errors.Is(err, web.ErrEarlyClock) {
+					break
+				}
+			}
+			if errors.Is(err, web.ErrEarlyClock) {
+				// Sharing failure blocks VPN recovery, not LAN management.
+				err = h.WaitForHomeAfterGrace(err, openHome, resume)
+				waiting = err == nil
 			}
 		}
-		if err != nil {
+		if waiting {
+			log.Print("HTTPS ожидает синхронизации времени. Пока доступ к панели только через SSH.")
+		} else if err != nil {
 			log.Printf("Домашний HTTPS отключён. Доступ через SSH сохранён. %v", err)
-		} else if *trial && *profiles && shareErr == nil {
+		} else if resume {
 			if err := h.EnableBootResume(); err != nil {
 				log.Print(err)
 			}

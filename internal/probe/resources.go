@@ -16,7 +16,7 @@ type RouterLimits struct {
 	Known, Low                     bool
 }
 
-var ErrMemory = errors.New("Мало свободной памяти для безопасного запуска Mihomo. Откройте диагностику и повторите позже.")
+var ErrMemory = errors.New("Мало свободной памяти для безопасного запуска ядра VPN. Откройте диагностику и повторите позже.")
 
 func kib(buf []byte, name string) (int, bool) {
 	for len(buf) > 0 {
@@ -26,12 +26,20 @@ func kib(buf []byte, name string) (int, bool) {
 		if !ok || string(key) != name {
 			continue
 		}
-		parts := bytes.Fields(value)
-		if len(parts) != 2 || string(parts[1]) != "kB" {
+		// /proc uses ASCII whitespace. Avoid a slice of fields on each
+		// request, especially on kernels that need the cache estimate.
+		raw, unit := bytes.CutSuffix(bytes.TrimSpace(value), []byte("kB"))
+		if !unit || len(raw) == 0 || (raw[len(raw)-1] != ' ' && raw[len(raw)-1] != '\t') {
 			break
 		}
-		n, e := strconv.Atoi(string(parts[0]))
-		return n, e == nil && n >= 0
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
+			break
+		}
+		if n, e := strconv.Atoi(string(raw)); e == nil {
+			return n, true
+		}
+		break
 	}
 	return 0, false
 }
@@ -42,9 +50,12 @@ func limits(buf []byte, cpus int) RouterLimits {
 	if !known {
 		// Older kernels have no MemAvailable. Do not count swap or shared pages.
 		if free, ok := kib(buf, "MemFree"); ok {
-			cached, _ := kib(buf, "Cached")
-			shared, _ := kib(buf, "Shmem")
-			available, known = free+max(0, cached-shared)/2, true
+			available, known = free, true
+			cached, hasCache := kib(buf, "Cached")
+			shared, hasShared := kib(buf, "Shmem")
+			if hasCache && hasShared && cached > shared {
+				available += (cached - shared) / 2
+			}
 		}
 	}
 	v := RouterLimits{Total: total, Available: available, Known: known, Workers: 2, Batch: 16, Procs: 2, HeapMiB: 48}
@@ -61,10 +72,17 @@ func limits(buf []byte, cpus int) RouterLimits {
 	v.Low = known && available < (v.HeapMiB+16)*1024
 	return v
 }
-func Resources() RouterLimits {
+
+// LaunchLimits takes a fresh snapshot at each admission decision. Panel
+// RSS is diagnostic only and never influences the core or batch size.
+func LaunchLimits() RouterLimits {
 	b, _ := os.ReadFile("/proc/meminfo")
-	v := limits(b, runtime.NumCPU())
-	b, _ = os.ReadFile("/proc/self/status")
+	return limits(b, runtime.NumCPU())
+}
+
+func Resources() RouterLimits {
+	v := LaunchLimits()
+	b, _ := os.ReadFile("/proc/self/status")
 	v.PanelRSS, _ = kib(b, "VmRSS")
 	return v
 }

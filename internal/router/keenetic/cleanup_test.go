@@ -18,7 +18,7 @@ func TestDetachedTUNFragments(t *testing.T) {
 	const markRule = udp + "--set-mark 0x4250"
 	const saved = "-N B2PK_TRIAL\n-A " + dst + "\n-A " + udp + "--set-xmark 0x4250/0xffffffff"
 	const del = "iptables -t mangle -D "
-	for _, scenario := range []string{"recover", "ingress", "foreign", "duplicate", "changed", "active", "extra reference", "missing rule", "conflict"} {
+	for _, scenario := range []string{"recover", "quic", "other-port", "ingress", "foreign", "duplicate", "changed", "active", "extra reference", "missing rule", "conflict"} {
 		t.Run(scenario, func(t *testing.T) {
 			state := residualState()
 			state["ipset list -n"] = lease
@@ -27,6 +27,15 @@ func TestDetachedTUNFragments(t *testing.T) {
 			state["iptables -t mangle -C "+dst] = ""
 			state["iptables -t mangle -C "+markRule] = ""
 			switch scenario {
+			case "quic", "other-port":
+				tail := quicTail
+				if scenario == "other-port" {
+					tail = strings.Replace(tail, "443", "444", 1)
+				}
+				extra := "\n-A " + chain + " " + tail
+				state[listing] += extra
+				state[listing+" "+chain] += extra
+				state["iptables -t mangle -C "+chain+" "+tail] = ""
 			case "ingress":
 				state["ipset list -n"] += "\n" + gate
 				state[listing] += "\n" + savedIngress
@@ -75,8 +84,11 @@ func TestDetachedTUNFragments(t *testing.T) {
 				t.Fatal("read-only check")
 			}
 			err := tr.checkRules(true)
-			if scenario == "recover" {
+			if scenario == "recover" || scenario == "quic" {
 				want := []string{del + dst, del + markRule, "iptables -t mangle -X " + chain, "ipset destroy " + lease}
+				if scenario == "quic" {
+					want = append([]string{del + chain + " " + quicTail}, want...)
+				}
 				if err != nil || tr.conflicts() != nil || !slices.Equal(removed, want) {
 					t.Fatal(err, removed)
 				}

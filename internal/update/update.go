@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	base      = "/opt/etc/beam2pk/lab"
-	service   = "/opt/etc/init.d/S99beam2pk"
-	maxBinary = 32 << 20
+	base        = "/opt/etc/beam2pk/lab"
+	service     = "/opt/etc/init.d/S99beam2pk"
+	maintenance = "/tmp/.beam2pk-maintenance"
+	maxBinary   = 32 << 20
 )
 
 //go:embed replace.sh
@@ -37,12 +38,31 @@ var replace string
 // Populated by the release build. Development builds are not release tags.
 var buildTag string
 
+// A release candidate may accept its matching stable version, but it
+// must never turn "latest" into a downgrade to a previous release line.
+// The build supplies the minimum stable tag separately from buildTag.
+var candidateFloor string
+
+func verifierFloor() string {
+	if buildTag != "" {
+		return buildTag
+	}
+	return candidateFloor
+}
+
+func InstallerEnabled() bool {
+	_, err := parseSource([]byte(releaseRepo + " " + releaseKey))
+	return err == nil && versionPattern.MatchString(verifierFloor())
+}
+
 var (
 	errDisabled    = errors.New("Подписанные обновления не настроены для этой установки.")
 	errSource      = errors.New("Не удалось получить релиз из доверенного репозитория.")
 	errSignature   = errors.New("Подпись, версия или контрольная сумма релиза не прошли проверку.")
 	errSame        = errors.New("Эта версия уже установлена.")
 	errBackup      = errors.New("Не удалось сохранить резервную копию. Проверьте место на накопителе и повторите через минуту.")
+	errPending     = errors.New("Сохранено восстановление VPN. Выключите VPN или отмените повторы перед обновлением.")
+	errMaintenance = errors.New("Панель уже обслуживается. Дождитесь окончания обновления и проверьте состояние службы.")
 	errDisk        = errors.New("Не удалось подготовить обновление. Текущая версия сохранена.")
 	repoPattern    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
 	versionPattern = regexp.MustCompile("^v(0|[1-9][0-9]{0,7})[.](0|[1-9][0-9]{0,7})[.](0|[1-9][0-9]{0,7})$")
@@ -71,7 +91,7 @@ func parseSource(raw []byte) (source, error) {
 }
 
 func trusted() (source, error) {
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 || !versionPattern.MatchString(verifierFloor()) {
 		return source{}, errDisabled
 	}
 	switch runtime.GOARCH {
@@ -106,6 +126,25 @@ func trusted() (source, error) {
 }
 
 func Available() bool { _, e := trusted(); return e == nil }
+
+// Check only on mutations. The installer uses this short-lived gate while
+// committing or rolling back. Reads and emergency stop remain available.
+func MaintenanceActive() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := os.Lstat(maintenance)
+	return !os.IsNotExist(err)
+}
+
+func checkIdle(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, "vpn-resume.json")); err == nil {
+		return errPending
+	} else if !os.IsNotExist(err) {
+		return errDisk
+	}
+	return nil
+}
 
 func allowed(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
@@ -250,7 +289,8 @@ var releaseRepo, releaseKey string
 
 func LatestRelease(floor string) (string, error) {
 	src, e := parseSource([]byte(releaseRepo + " " + releaseKey))
-	if e != nil || !versionPattern.MatchString(floor) || !versionPattern.MatchString(buildTag) {
+	current := verifierFloor()
+	if e != nil || !versionPattern.MatchString(floor) || !versionPattern.MatchString(current) {
 		return "", errDisabled
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -266,7 +306,22 @@ func LatestRelease(floor string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	return installerTarget(src, manifest, sig, runtime.GOARCH, floor, buildTag)
+	return installerTarget(src, manifest, sig, runtime.GOARCH, floor, current)
+}
+
+func panelTarget(src source, manifest, sig []byte, name string) (string, string, error) {
+	floor := verifierFloor()
+	if !versionPattern.MatchString(floor) {
+		return "", "", errDisabled
+	}
+	tag, digest, err := verify(src, manifest, sig, name, buildTag)
+	if err != nil {
+		return "", "", err
+	}
+	if newer(floor, tag) {
+		return "", "", errors.New("Стабильный выпуск для этой версии ещё не опубликован. Текущая панель сохранена.")
+	}
+	return tag, digest, nil
 }
 
 func installerTarget(src source, manifest, sig []byte, arch, floor, current string) (string, error) {
@@ -293,8 +348,20 @@ func helper(ctx context.Context, args ...string) *exec.Cmd {
 // Success hands the restart to a short-lived independent process. The HTTP
 // handler must reject new operations until the panel restarts.
 func Apply(parent context.Context) (string, error) {
+	return ApplyWithFailure(parent, nil)
+}
+
+// If the helper aborts before stopping the old process, notify that
+// process so it can accept commands again. Never retry an update here.
+func ApplyWithFailure(parent context.Context, failed func()) (string, error) {
 	src, e := trusted()
 	if e != nil {
+		return "", e
+	}
+	if MaintenanceActive() {
+		return "", errMaintenance
+	}
+	if e := checkIdle(base + "/data"); e != nil {
 		return "", e
 	}
 	ctx, cancel := context.WithTimeout(parent, 75*time.Second)
@@ -311,7 +378,7 @@ func Apply(parent context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	tag, digest, e := verify(src, manifest, sig, name, buildTag)
+	tag, digest, e := panelTarget(src, manifest, sig, name)
 	if e != nil {
 		return "", e
 	}
@@ -327,6 +394,11 @@ func Apply(parent context.Context) (string, error) {
 	}
 	if hex.EncodeToString(h.Sum(nil)) == digest {
 		return "", errSame
+	}
+	// Fail before touching the backup or starting an independent helper
+	// if the service has entered a wait while the release was fetched.
+	if e := checkIdle(base + "/data"); e != nil {
+		return "", e
 	}
 	bak, e := helper(ctx, "backup").Output()
 	backup := strings.TrimSpace(string(bak))
@@ -357,6 +429,10 @@ func Apply(parent context.Context) (string, error) {
 		return "", errDisk
 	}
 	done = true
-	go cmd.Wait()
-	return fmt.Sprintf("Релиз %s проверен. Панель перезапустится. При ошибке запуска восстановится прежняя версия. Обновите страницу через 20 секунд.", tag), nil
+	go func() {
+		if cmd.Wait() != nil && failed != nil {
+			failed()
+		}
+	}()
+	return fmt.Sprintf("Релиз %s проверен. После перезапуска войдите заново и проверьте версию. При ошибке запуска панель попробует вернуть прежнюю программу. Резервная копия %s.", tag, backup), nil
 }

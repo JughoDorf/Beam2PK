@@ -6,7 +6,7 @@ dest=${1:-bin/release}
 [[ $# -le 1 || $# == 3 ]]
 expected=(
   beam2pk start-local.sh start-lab.sh setup-home.sh S99beam2pk
-  keenetic-lab.md install.md README.md wireguard.md beam2pk-share.sh
+  keenetic-lab.md install.md README.md wireguard.md smart-vpn.md beam2pk-share.sh zz-beam2pk-tun.sh
   LICENSE THIRD_PARTY_NOTICES.md rules/ru.mrs rules/category-ru.mrs rules/ru-lan.txt
 )
 (cd "$dest" && sha256sum -c checksums.txt)
@@ -18,7 +18,11 @@ if [[ $# == 3 ]]; then
   pinned_release
   [[ $pinned_repo == "$2" && $pinned_tag == "$3" && -z $pinned_sha ]]
 fi
-for arch in arm64 mipsle mips arm; do
+architectures=(arm64 mipsle mips arm)
+if [[ $# == 1 && ${BEAM2PK_LOCAL_ARM64_ONLY:-} == 1 && "$dest" == bin/rc1-isolated/bundle-* ]]; then
+  architectures=(arm64)
+fi
+for arch in "${architectures[@]}"; do
   stem=beam2pk-linux-$arch
   binary=$dest/$stem
   archive=$binary.tar.gz
@@ -42,6 +46,10 @@ for arch in arm64 mipsle mips arm; do
     hash=$(tar -xOzf "$archive" "rules/$file" | sha256sum)
     grep -Fxq "${hash%% *}  $file" deployment/keenetic/data/checksums.txt
   done
+  for file in beam2pk-share.sh zz-beam2pk-tun.sh; do
+    tar -xOzf "$archive" "$file" | cmp - "deployment/keenetic/$file"
+  done
+  tar -xOzf "$archive" smart-vpn.md | cmp - docs/smart-vpn.md
   for file in LICENSE THIRD_PARTY_NOTICES.md; do
     tar -xOzf "$archive" "$file" | cmp - "$file"
   done

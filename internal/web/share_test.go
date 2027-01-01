@@ -182,26 +182,35 @@ func TestShareVPNRequiresHealthyHomeTUN(t *testing.T) {
 	options := &networkOptions{Mode: "tun", Scope: "home"}
 	a := &app{trial: &keenetic.Trial{}, share: controller, conn: connection{core: core}, vpn: &homeVPN{network: options, link: link, jobs: jobs}}
 	a.trial.UseProfiles()
-	check := func(want bool) {
+	check := func(want, unknown bool) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		a.serveShare(w, httptest.NewRequest(http.MethodGet, "https://home.example.org/api/share", nil))
 		var got keenetic.ShareStatus
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Active || got.ViaVPN != want {
-			t.Fatalf("expected viaVPN=%v", want)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Active || got.ViaVPN != want || got.PathUnknown != unknown {
+			t.Fatalf("expected viaVPN=%v, pathUnknown=%v", want, unknown)
 		}
 	}
-	check(true)
+	check(false, true)
+	a.conn.checked = time.Now().Add(-keenetic.LeaseTime).Unix()
+	check(false, true)
+	a.conn.checked = time.Now().Unix()
+	check(false, true) // HTTPS alone cannot confirm the forwarding lease.
+	a.vpn.last = a.conn.checked
+	check(true, false)
+	a.conn.expires = time.Now().Unix()
+	check(false, true)
+	a.conn.expires = 0
 	options.Mode = "tproxy"
-	check(false)
+	check(false, false)
 	options.Mode, options.Scope = "tun", "selected"
-	check(false)
+	check(false, false)
 	options.Scope = "home"
 	link.closed = true
-	check(false)
+	check(false, true)
 	link.closed, jobs.closed = false, true
-	check(false)
+	check(false, true)
 	jobs.closed = false
 	close(core.done)
-	check(false)
+	check(false, true)
 }

@@ -35,6 +35,26 @@ func TestNativeProfile(t *testing.T) {
 		t.Fatal("document retained")
 	}
 }
+func TestDNSPolicyCannotLoseResolverConditions(t *testing.T) {
+	for _, policy := range []string{
+		`{"queryStrategy":"UseIPv4"}`,
+		`{"clientIp":"192.0.2.1","servers":["1.1.1.1"]}`,
+		`{"tag":"custom","servers":["1.1.1.1"]}`,
+		`{"servers":[{"address":"1.1.1.1","domains":[" "]}]}`,
+		`{"servers":[{"address":"1.1.1.1","queryStrategy":"UseIPv6"}]}`,
+		`{"servers":[{"address":"1.1.1.1","port":5353}]}`,
+		`{"servers":[{"address":"1.1.1.1","skipFallback":true}]}`,
+	} {
+		if _, err := NativeDNS(t.Context(), []byte(`{"dns":`+policy+`}`)); err == nil {
+			t.Fatal("ignored resolver condition", policy)
+		}
+	}
+	const valid = `{"dns":{"queryStrategy":"UseIPv4","servers":[{"address":"1.1.1.1","queryStrategy":"UseIPv4","domains":["domain:example.org"]}]}}`
+	if cfg, err := NativeDNS(t.Context(), []byte(valid)); err != nil || cfg["queryStrategy"] != "UseIPv4" {
+		t.Fatal("lost resolver strategy", err)
+	}
+}
+
 func TestNativeRejectUnsafe(t *testing.T) {
 	for _, part := range []string{`"sockopt":{"dialerProxy":"alt"},`, `"tlsSomething":{},`, `"rawSettings":{"header":{"type":"http"}},`} {
 		v, e := Parse([]byte(strings.Replace(nativeExample, `"network"`, part+`"network"`, 1)))

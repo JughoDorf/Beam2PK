@@ -34,7 +34,9 @@ jobs:
           go mod download
           go mod verify
           go generate ./internal/web
+          go run ./internal/web/pack -dir internal/web -check
           test -s internal/web/share_routes.json
+          git diff --exit-code -- internal/web/share_routes.json
           for asset in internal/web/static/*; do
             [[ "$asset" == *.gz ]] || gzip -dc "$asset.gz" | cmp - "$asset"
           done

@@ -42,7 +42,7 @@ func (a *app) prepare(ctx context.Context, c command) (subs.Subscription, error)
 				return item, e
 			}
 		}
-		item, e = a.fetch(ctx, c.Source)
+		item, e = a.fetchSubscription(ctx, c.Source)
 		item.Checked = time.Now().Unix()
 	} else {
 		if strings.TrimSpace(c.Text) == "" {
@@ -84,5 +84,9 @@ func (a *app) preview(ctx context.Context, c command) (obj, error) {
 	for _, p := range v.Profiles {
 		rows = append(rows, obj{"name": p.Name, "country": p.Country, "members": len(p.Members), "network": strings.ToUpper(p.Network), "security": p.Security})
 	}
-	return obj{"preview": true, "id": v.ID, "title": v.Title, "format": v.Format, "profiles": rows, "nodes": len(v.Nodes), "skipped": v.Skipped, "duplicates": v.Duplicates, "expires": v.Expires, "ttl": int(previewTTL.Seconds())}, nil
+	engine := "Mihomo"
+	if a.trial != nil && a.trial.Profiles() && v.Kind == "url" && v.Format == "Xray JSON" {
+		engine = "Xray"
+	}
+	return obj{"preview": true, "id": v.ID, "title": v.Title, "format": v.Format, "engine": engine, "profiles": rows, "nodes": len(v.Nodes), "skipped": v.Skipped, "duplicates": v.Duplicates, "expires": v.Expires, "ttl": int(previewTTL.Seconds())}, nil
 }

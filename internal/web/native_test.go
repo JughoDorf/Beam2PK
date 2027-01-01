@@ -1,9 +1,11 @@
 package web
 
 import (
-	"beam2pk/internal/subs"
 	"context"
+	"strings"
 	"testing"
+
+	"beam2pk/internal/subs"
 )
 
 func TestNativeUsesFreshProfile(t *testing.T) {
@@ -14,19 +16,36 @@ func TestNativeUsesFreshProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub.Kind = "url"
+	sub.Source = subs.Source{URL: "https://provider.invalid/sub", XrayJSON: true}
 	sub.ID = subs.ID()
+	sub.Selected = sub.Profiles[0].ID
 	sub.NativeXray = true
 	sub.RelayID = "saved"
 	sub.SplitRU = true
 	if err = sub.Stage(dir); err != nil {
 		t.Fatal(err)
 	}
-	a := app{dir: dir, lib: subs.Library{Items: []subs.Subscription{sub}, Active: sub.ID}, fetch: func(context.Context, subs.Source) (subs.Subscription, error) { return subs.Parse([]byte(text)) }}
+	// A provider fetch includes the original source and URL kind. Change
+	// only the native document, keeping the manually selected exit intact.
+	freshText := strings.Replace(text, `"tag":"one"`, `"tag":"one","mux":{"enabled":false}`, 1)
+	a := app{dir: dir, lib: subs.Library{Items: []subs.Subscription{sub}, Active: sub.ID}}
+	a.fetch = func(_ context.Context, src subs.Source) (subs.Subscription, error) {
+		if src != sub.Source {
+			t.Fatal("wrong subscription source")
+		}
+		fresh, e := subs.Parse([]byte(freshText))
+		fresh.Kind, fresh.Source = "url", src
+		return fresh, e
+	}
 	s := a.lib.Current()
 	ctx := context.Background()
 	targets := []subs.Profile{s.Profiles[0]}
-	if _, e := a.verifiedNodes(ctx, s, targets...); e != nil || len(targets[0].XrayJSON) == 0 || s.Profiles[0].XrayJSON != nil {
-		t.Fatal("profile is stale or retained", e)
+	nodes, e := a.verifiedNodes(ctx, s, targets...)
+	if e != nil || len(nodes) != 1 || string(targets[0].XrayJSON) != freshText || s.Profiles[0].XrayJSON != nil {
+		t.Fatalf("profile is stale or retained: nodes=%d status=%s err=%v", len(nodes), s.Status(), e)
+	}
+	if targets[0].Pinned == "" || targets[0].Pinned != nodes[0].Name || s.Profiles[0].Pinned != "" || s.Selected != sub.Selected || s.Member != 0 {
+		t.Fatal("manual selection changed or runtime pin persisted")
 	}
 	if _, _, e := a.apply(ctx, &a.lib, command{Action: "relay"}); e == nil {
 		t.Fatal("Xray allowed relay")

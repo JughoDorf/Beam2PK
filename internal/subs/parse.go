@@ -8,15 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"go.yaml.in/yaml/v3"
 )
 
 const MaxBody = 5 << 20
@@ -36,10 +33,16 @@ func Label(s string) string {
 	if strings.Contains(s, "://") {
 		return ""
 	}
-	if utf8.RuneCountInString(s) > 90 {
-		s = string([]rune(s)[:90])
+	// Avoid converting an entire provider-supplied label into []rune.
+	// Clone short slices so a single name cannot retain a large payload.
+	count := 0
+	for i := range s {
+		if count == 90 {
+			return strings.Clone(s[:i])
+		}
+		count++
 	}
-	return s
+	return strings.Clone(s)
 }
 func country(s string) (string, string) {
 	r := []rune(s)
@@ -50,9 +53,15 @@ func country(s string) (string, string) {
 }
 func decode(s string) ([]byte, error) { return decodeBytes([]byte(s)) }
 func decodeBytes(src []byte) ([]byte, error) {
-	// Normal Base64 decodes directly. Only allocate a normalization buffer for
-	// whitespace or the URL-safe alphabet. The caller's input stays intact.
-	if bytes.ContainsAny(src, "-_ \t\n\r\v\f") || !utf8.Valid(src) || bytes.IndexFunc(src, unicode.IsSpace) >= 0 {
+	// Both decoders already ignore CR/LF. Wrapped URL-safe subscriptions
+	// need no extra buffer either. Only normalize on a decoding failure.
+	enc := base64.RawStdEncoding
+	if bytes.ContainsAny(src, "-_") {
+		enc = base64.RawURLEncoding
+	}
+	b := make([]byte, enc.DecodedLen(len(src)))
+	n, err := enc.Decode(b, bytes.TrimRight(src, "=\r\n"))
+	if err != nil && (bytes.IndexFunc(src, unicode.IsSpace) >= 0 || enc == base64.RawURLEncoding && bytes.ContainsAny(src, "+/")) {
 		src = bytes.Map(func(r rune) rune {
 			switch r {
 			case '-':
@@ -65,10 +74,8 @@ func decodeBytes(src []byte) ([]byte, error) {
 			}
 			return r
 		}, src)
+		n, err = base64.RawStdEncoding.Decode(b, bytes.TrimRight(src, "="))
 	}
-	src = bytes.TrimRight(src, "=")
-	b := make([]byte, base64.RawStdEncoding.DecodedLen(len(src)))
-	n, err := base64.RawStdEncoding.Decode(b, src)
 	return b[:n], err
 }
 func trimPayload(raw []byte) []byte {
@@ -119,10 +126,21 @@ func (n *Node) normalize() bool {
 			if len(n.WS.Path) > 4096 {
 				return false
 			}
-			host := n.WS.Headers["Host"]
-			n.WS.Headers = nil
-			if host != "" {
-				n.WS.Headers = map[string]string{"Host": host}
+			host, hasHost := "", false
+			for key, value := range n.WS.Headers {
+				if strings.EqualFold(key, "Host") {
+					if hasHost && host != value {
+						return false
+					}
+					host, hasHost = value, true
+				}
+			}
+			// A value copy of Node still shares WS with other profile
+			// aliases. Keep canonical headers read-only. Copy on change.
+			if host == "" && n.WS.Headers != nil {
+				n.WS = &WS{Path: n.WS.Path}
+			} else if host != "" && (len(n.WS.Headers) != 1 || n.WS.Headers["Host"] != host) {
+				n.WS = &WS{Path: n.WS.Path, Headers: map[string]string{"Host": host}}
 			}
 		}
 	case "grpc":
@@ -157,15 +175,25 @@ type catalog struct {
 	names  map[string]int
 }
 
+// Size the working set once for typical lists. This is only a capacity
+// hint, never a reason to trust counts supplied by the provider.
+func (c *catalog) reserve(size int) {
+	size = min(size, 1000)
+	c.names = make(map[string]int, size)
+	c.ids = make(map[[32]byte]int, size)
+	if c.sub.Format != "Xray JSON" {
+		c.labels = make(map[alias]bool, size)
+	}
+	c.sub.Nodes = make([]Node, 0, size)
+	c.sub.Profiles = make([]Profile, 0, size)
+}
+
 func (c *catalog) add(title string, nodes []Node) error {
 	if err := refusalText(title); err != nil {
 		return err
 	}
-	code, name := country(Label(title))
-	if name == "" {
-		name = fmt.Sprintf("Профиль %d", len(c.sub.Profiles)+1)
-	}
-	p := Profile{ID: ID(), Country: code, Name: name}
+	label := Label(title)
+	var p Profile
 	seen := map[int]bool{}
 	for _, n := range nodes {
 		if !n.normalize() {
@@ -182,12 +210,18 @@ func (c *catalog) add(title string, nodes []Node) error {
 				return ErrLimit
 			}
 			n.Name = fmt.Sprintf("vless-%x", key[:8])
+			if n.GRPC != nil && n.GRPC.Binding != "" {
+				if c.sub.GRPCBindings == nil {
+					c.sub.GRPCBindings = make(map[string]string)
+				}
+				c.sub.GRPCBindings[n.Name] = n.GRPC.Binding
+			}
 			c.sub.Nodes = append(c.sub.Nodes, n)
 			c.ids[key] = idx
 		}
 		// Keep different named profiles for the same endpoint, but probe it once.
 		if c.sub.Format != "Xray JSON" {
-			k := alias{idx, Label(title)}
+			k := alias{idx, label}
 			if c.labels[k] {
 				c.sub.Duplicates++
 				continue
@@ -198,19 +232,19 @@ func (c *catalog) add(title string, nodes []Node) error {
 			c.sub.Duplicates++
 			continue
 		}
-		if !seen[idx] {
-			if len(p.Members) == 0 {
-				p.Network = n.Network
-				p.Security = n.Security()
-			} else {
-				if p.Network != n.Network {
-					p.Network = "MIX"
-				}
-				if p.Security != n.Security() {
-					p.Security = "MIX"
-				}
+		if len(p.Members) == 0 {
+			p.Network = n.Network
+			p.Security = n.Security()
+		} else {
+			if p.Network != n.Network {
+				p.Network = "MIX"
 			}
-			p.Members = append(p.Members, idx)
+			if p.Security != n.Security() {
+				p.Security = "MIX"
+			}
+		}
+		p.Members = append(p.Members, idx)
+		if len(nodes) > 1 {
 			seen[idx] = true
 		}
 	}
@@ -220,6 +254,11 @@ func (c *catalog) add(title string, nodes []Node) error {
 	if len(c.sub.Profiles) >= 1000 {
 		return ErrLimit
 	}
+	code, name := country(label)
+	if name == "" {
+		name = fmt.Sprintf("Профиль %d", len(c.sub.Profiles)+1)
+	}
+	p.ID, p.Country = ID(), code
 	base := name
 	for c.names[name] != 0 {
 		c.names[base]++
@@ -236,13 +275,54 @@ func parseURI(line string) (Node, string) {
 	if err != nil || u.Scheme != "vless" || u.User == nil {
 		return Node{}, ""
 	}
-	q := u.Query()
-	if q.Get("encryption") != "" && q.Get("encryption") != "none" {
+	// URL.Query silently drops malformed pairs, potentially turning TLS
+	// into a plain connection or a WebSocket path into the default path.
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Node{}, u.Fragment
+	}
+	// Exporters vary in key casing and spelling. Merge aliases before
+	// checking for conflicting parameters, preserving case-sensitive values.
+	for key, vals := range q {
+		field := strings.ToLower(key)
+		switch field {
+		case "servername":
+			field = "sni"
+		case "fingerprint":
+			field = "fp"
+		case "publickey":
+			field = "pbk"
+		case "shortid":
+			field = "sid"
+		case "network", "transport":
+			field = "type"
+		case "security", "type", "encryption", "headertype", "sni", "fp", "flow", "pbk", "sid", "alpn", "path", "host", "servicename":
+		default:
+			continue
+		}
+		if key != field {
+			q[field] = append(q[field], vals...)
+			delete(q, key)
+		}
+		for _, v := range q[field][1:] {
+			if v != q[field][0] {
+				return Node{}, u.Fragment
+			}
+		}
+	}
+	if header := q.Get("headertype"); header != "" && !strings.EqualFold(header, "none") {
+		return Node{}, u.Fragment
+	}
+	if q.Get("encryption") != "" && !strings.EqualFold(q.Get("encryption"), "none") {
 		return Node{}, u.Fragment
 	}
 	port, _ := strconv.Atoi(u.Port())
-	n := Node{Type: "vless", Host: u.Hostname(), Port: port, UUID: u.User.Username(), Network: q.Get("type"), UDP: true, SNI: q.Get("sni"), Fingerprint: q.Get("fp"), Flow: q.Get("flow")}
-	switch q.Get("security") {
+	n := Node{Type: "vless", Host: u.Hostname(), Port: port, UUID: u.User.Username(), Network: strings.ToLower(q.Get("type")), UDP: true, SNI: q.Get("sni"), Fingerprint: q.Get("fp"), Flow: q.Get("flow")}
+	security := strings.ToLower(q.Get("security"))
+	if security != "reality" && (q.Get("pbk") != "" || q.Get("sid") != "") {
+		return Node{}, u.Fragment
+	}
+	switch security {
 	case "tls":
 		n.TLS = true
 	case "reality":
@@ -253,12 +333,18 @@ func parseURI(line string) (Node, string) {
 	}
 	if v := q.Get("alpn"); v != "" {
 		n.ALPN = strings.Split(v, ",")
+		for i, protocol := range n.ALPN {
+			n.ALPN[i] = strings.TrimSpace(protocol)
+			if n.ALPN[i] == "" {
+				return Node{}, u.Fragment
+			}
+		}
 	}
 	if n.Network == "ws" {
 		n.WS = &WS{q.Get("path"), map[string]string{"Host": q.Get("host")}}
 	}
 	if n.Network == "grpc" {
-		n.GRPC = &GRPC{q.Get("serviceName")}
+		n.GRPC = &GRPC{Service: q.Get("servicename")}
 	}
 	return n, u.Fragment
 }
@@ -280,17 +366,20 @@ func Parse(raw []byte) (Subscription, error) {
 			return zero, err
 		}
 	}
-	c := catalog{labels: map[alias]bool{}, ids: map[[32]byte]int{}, names: map[string]int{}}
-	if !bytes.ContainsRune(raw, ':') {
+	var c catalog
+	if raw[0] != '[' && raw[0] != '{' && !bytes.ContainsRune(raw, ':') {
 		b, e := decodeBytes(raw)
-		if e != nil || !utf8.Valid(b) {
+		if e != nil {
 			return zero, ErrFormat
 		}
 		raw = trimPayload(b)
 		c.sub.Format = "Base64"
 	}
-	if len(raw) == 0 || !utf8.Valid(raw) || raw[0] == '<' {
+	if len(raw) == 0 || !utf8.Valid(raw) {
 		return zero, ErrFormat
+	}
+	if raw[0] == '<' {
+		return zero, ErrHTML
 	}
 	if len(raw) < 1024 && !bytes.Contains(raw, []byte("://")) {
 		if err := refusalText(string(raw)); err != nil {
@@ -298,29 +387,28 @@ func Parse(raw []byte) (Subscription, error) {
 		}
 	}
 	switch {
-	case raw[0] == '[' || raw[0] == '{' && !bytes.Contains(raw, []byte(`"proxies"`)):
+	case raw[0] == '[' && bytes.HasPrefix(bytes.TrimSpace(raw[1:]), []byte{'"'}):
+		c.sub.Format = "VLESS JSON"
+		c.reserve(bytes.Count(raw, []byte("://")))
+		if err := c.parseLinks(raw); err != nil {
+			return zero, err
+		}
+	case raw[0] == '[' || raw[0] == '{' && !mihomoObject(raw):
 		c.sub.Format = "Xray JSON"
+		c.reserve(bytes.Count(raw, []byte(`"outbounds"`)))
 		if err := c.parseJSON(raw); err != nil {
 			return zero, err
 		}
-	case bytes.HasPrefix(raw, []byte("proxies:")) || bytes.Contains(raw, []byte("\nproxies:")) || raw[0] == '{':
+	case raw[0] == '{' || looksLikeYAML(raw):
 		c.sub.Format = "Mihomo YAML"
-		var input struct {
-			Proxies []Node `yaml:"proxies"`
-		}
-		dec := yaml.NewDecoder(bytes.NewReader(raw))
-		if err := dec.Decode(&input); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-			return zero, ErrFormat
-		}
-		for _, n := range input.Proxies {
-			if err := c.add(n.Name, []Node{n}); err != nil {
-				return zero, err
-			}
+		if err := c.parseMihomo(raw); err != nil {
+			return zero, err
 		}
 	default:
 		if c.sub.Format == "" {
 			c.sub.Format = "VLESS"
 		}
+		c.reserve(bytes.Count(raw, []byte("://")))
 		for len(raw) > 0 {
 			line, rest, _ := bytes.Cut(raw, []byte{'\n'})
 			raw = rest
@@ -332,8 +420,7 @@ func Parse(raw []byte) (Subscription, error) {
 			if text == "" || strings.HasPrefix(text, "#") {
 				continue
 			}
-			n, label := parseURI(text)
-			if err := c.add(label, []Node{n}); err != nil {
+			if err := c.addLink(text); err != nil {
 				return zero, err
 			}
 		}
@@ -341,13 +428,18 @@ func Parse(raw []byte) (Subscription, error) {
 	if len(c.sub.Profiles) == 0 {
 		return zero, ErrFormat
 	}
-	c.sub.Selected = c.sub.Profiles[0].ID
 	return c.sub, nil
 }
 
-// UnmarshalYAML starts with UDP enabled but respects an explicit false.
-func (n *Node) UnmarshalYAML(v *yaml.Node) error {
-	type plain Node
-	n.UDP = true
-	return v.Decode((*plain)(n))
+func (c *catalog) addLink(text string) error {
+	if len(text) > 16384 {
+		c.sub.Skipped++
+		return nil
+	}
+	if len(text) < 8 || !strings.EqualFold(text[:8], "vless://") {
+		c.sub.Skipped++
+		return refusalText(text)
+	}
+	n, label := parseURI(text)
+	return c.add(label, []Node{n})
 }

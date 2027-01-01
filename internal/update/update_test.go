@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -105,6 +106,34 @@ func TestStageAtomic(t *testing.T) {
 	}
 }
 
+func TestPendingVPNBlocksUpdate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vpn-resume.json")
+	if err := checkIdle(dir); err != nil {
+		t.Fatal(err)
+	}
+	// No parsing here. Even an incomplete write or a newer format must
+	// remain untouched until the panel explicitly cancels recovery.
+	for _, contents := range []string{"", "{", `{"boot":"first","wait":{"failures":2,"waits":3}}`} {
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkIdle(dir); err != errPending {
+			t.Fatal("allowed pending recovery", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != contents {
+			t.Fatal("changed the operator's recovery marker", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkIdle(dir); err != nil {
+		t.Fatal("cancelled recovery still blocks the update", err)
+	}
+}
+
 func TestInstallerTarget(t *testing.T) {
 	pub, priv, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
@@ -130,5 +159,48 @@ func TestInstallerTarget(t *testing.T) {
 	sig[0] ^= 1
 	if _, e := installerTarget(src, data, sig, "arm64", "v0.20.3", "v0.20.3"); e == nil {
 		t.Fatal("invalid signature accepted")
+	}
+}
+
+func TestCandidateUpgradeFloor(t *testing.T) {
+	const floor = "v0.21.0"
+	oldRepo, oldKey, oldBuild, oldFloor := releaseRepo, releaseKey, buildTag, candidateFloor
+	defer func() { releaseRepo, releaseKey, buildTag, candidateFloor = oldRepo, oldKey, oldBuild, oldFloor }()
+	releaseRepo, releaseKey, buildTag, candidateFloor = "", "", "", ""
+	if InstallerEnabled() {
+		t.Fatal("local build advertised a missing verifier")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseRepo, releaseKey, candidateFloor = "fixture/Beam2PK", base64.StdEncoding.EncodeToString(der), floor
+	src := source{releaseRepo, pub}
+	if !InstallerEnabled() {
+		t.Fatal("RC cannot verify signed upgrades")
+	}
+	const file = "beam2pk-linux-arm64"
+	line := strings.Repeat("b", 64) + "  " + file
+	for _, target := range []string{"v0.20.5", floor, "v0.21.1"} {
+		body := []byte("# Beam2PK fixture/Beam2PK " + target + "\n" + line + "\n" + line + ".tar.gz\n")
+		sig := ed25519.Sign(priv, body)
+		_, installerErr := installerTarget(src, body, sig, "arm64", "v0.20.5", verifierFloor())
+		tag, _, panelErr := panelTarget(src, body, sig, file)
+		if target == "v0.20.5" {
+			if panelErr == nil || installerErr == nil {
+				t.Fatal("unexpected downgrade")
+			}
+		} else if panelErr != nil || installerErr != nil || tag != target {
+			t.Fatal("candidate must accept matching stable or newer", panelErr, installerErr)
+		}
+		buildTag = target
+		if _, _, err := panelTarget(src, body, sig, file); err != errSame {
+			t.Fatal("stable release must not replace itself")
+		}
+		buildTag = ""
 	}
 }

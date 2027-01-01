@@ -79,7 +79,7 @@ func (p *nativePlan) tcpGroup() string {
 			continue
 		}
 		key, _ := rule["outboundTag"].(string)
-		if _, ok := p.load[key]; ok {
+		if len(p.selectors[key]) > 0 || p.load[key] != nil {
 			return key
 		}
 		// An explicit VLESS target is a group of one. Faster auxiliary
@@ -110,6 +110,12 @@ func (p *nativePlan) balance(cfg object, preferred string, offset int) error {
 	var bal []object
 	var observed []string
 	for key, strategy := range p.load {
+		// In the normalized plan only rules reference groups. Selectors
+		// and fallback tags are concrete exits, and health checks follow
+		// the default TCP rule. An orphan needs neither probes nor a gate.
+		if !slices.ContainsFunc(p.rules, func(rule object) bool { return rule["outboundTag"] == key }) {
+			continue
+		}
 		var tags []string
 		fallback := ""
 		best := 0
@@ -164,11 +170,16 @@ func (p *nativePlan) balance(cfg object, preferred string, offset int) error {
 	return nil
 }
 
-func transparentXray(port int) object {
-	return object{"tag": "home-tproxy", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
+func transparentXray(port int, mode string) object {
+	in := object{"tag": "home-tproxy", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
 		"settings":       object{"network": "tcp,udp", "followRedirect": true},
-		"streamSettings": object{"sockopt": object{"tproxy": "tproxy"}},
-		"sniffing":       object{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}}
+		"streamSettings": object{"sockopt": object{"tproxy": "tproxy"}}}
+	// Global routing has no domain or protocol decisions on this inbound.
+	// Sniffing remains necessary for regional, service and provider rules.
+	if mode != "global" {
+		in["sniffing"] = object{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
+	}
+	return in
 }
 
 func (s *localSession) DirectTCP() []netip.Prefix { return s.directTCP }

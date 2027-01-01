@@ -3,6 +3,7 @@ package keenetic
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -62,6 +63,7 @@ func TestRollbackAtEveryStep(t *testing.T) {
 		for i := fail - 1; i >= 0; i-- {
 			want = append(want, ops[i].undo)
 		}
+		want = append(want, "ip -4 rule show", "ip -4 route show table "+table, "iptables -t mangle -S", "ipset list -n")
 		if !slices.Equal(calls, want) {
 			t.Fatal(fail, calls)
 		}
@@ -75,6 +77,50 @@ func TestRollbackAtEveryStep(t *testing.T) {
 		}
 	}
 }
+func TestCaptureScopeDoesNotIgnoreSecondFamily(t *testing.T) {
+	v4 := &net.IPNet{IP: net.IPv4(192, 168, 9, 1), Mask: net.CIDRMask(24, 32)}
+	for _, addr := range []string{"fe80::1", "fd00::1", "2001:db8::1"} {
+		v6 := &net.IPNet{IP: net.ParseIP(addr), Mask: net.CIDRMask(64, 128)}
+		for _, list := range [][]net.Addr{{v4, v6}, {v6, v4}} {
+			scope, err := captureScope(list)
+			if addr == "fe80::1" {
+				if err != nil || scope != "192.168.9.0/24" {
+					t.Fatal("link-local changed the home scope", err)
+				}
+			} else if !errors.Is(err, ErrHomeIPv6) || !errors.Is(err, ErrConflict) || scope != "" {
+				t.Fatal("mixed bridge admitted", addr, scope, err)
+			}
+		}
+	}
+}
+
+func TestTimeoutAfterKernelWriteRequiresCleanSnapshot(t *testing.T) {
+	for _, mode := range []string{"tun", "tproxy"} {
+		tr := tproxyFixture(0)
+		tr.policy.mode = mode
+		var uncertain, inspected bool
+		tr.run = func(cmd string) (string, error) {
+			switch {
+			case strings.HasPrefix(cmd, "ip -4 rule add "):
+				uncertain = true
+				return "", context.DeadlineExceeded
+			case strings.HasPrefix(cmd, "ip -4 rule del "):
+				t.Fatal("deleted an unacknowledged rule")
+			case uncertain && cmd == "ip -4 rule show":
+				inspected = true
+				return table + ": from all lookup " + table, nil
+			}
+			return "", nil
+		}
+		if err := tr.apply(t.Context(), false, func() error {
+			t.Fatal("admitted a partial plan")
+			return nil
+		}); !errors.Is(err, ErrCleanup) || !inspected {
+			t.Fatal(mode, "partial plan was not reported", err)
+		}
+	}
+}
+
 func TestConflictAndCounters(t *testing.T) {
 	a := Trial{run: func(line string) (string, error) {
 		if strings.Contains(line, "rule show") {
@@ -108,5 +154,19 @@ func TestNoImplicitRussia(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("LAN exclusion")
+	}
+}
+
+func TestTProxyCounterIntegrity(t *testing.T) {
+	const valid = "   0\t128 TPROXY udp -- * *\n 18446744073709551615 999 TPROXY tcp -- * *"
+	tr := Trial{run: func(string) (string, error) { return valid, nil }}
+	if tcp, udp, ok := tr.counts(); !ok || tcp != ^uint64(0) || udp != 0 {
+		t.Fatal(tcp, udp, ok)
+	}
+	for _, row := range []string{"1 1 TPROXY tcp", "1 0 TPROXY udp", "0 9 TPROXY", "9 1 TPROXY all", "-1 10 TPROXY tcp"} {
+		tr.run = func(string) (string, error) { return valid + "\n" + row, nil }
+		if _, _, ok := tr.counts(); ok {
+			t.Fatalf("unexpected extra counter %q", row)
+		}
 	}
 }

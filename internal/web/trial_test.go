@@ -33,9 +33,8 @@ func TestTrialWAN(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
-			targets := []string{"https://first.invalid/", "https://second.invalid/"}
 			tr := wanRoundTrip(func(req *http.Request) (*http.Response, error) {
-				if calls >= 2 || req.URL.String() != targets[calls] {
+				if calls >= 2 || req.URL.String() != wanSites[calls].url {
 					t.Fatal("wrong endpoint")
 				}
 				code := []int{test.first, test.second}[calls]
@@ -44,14 +43,15 @@ func TestTrialWAN(t *testing.T) {
 					<-req.Context().Done()
 					return nil, req.Context().Err()
 				}
-				res := &http.Response{StatusCode: code, TLS: &tls.ConnectionState{}, Body: http.NoBody}
+				res := wanResponse(code, "")
 				if code < 0 {
 					res.StatusCode = 204
 					res.TLS = nil
 				}
 				return res, nil
 			})
-			if got := tryWANEndpoints(context.Background(), tr, 20*time.Millisecond, true, targets...); got != test.ok || calls != test.calls {
+			w := wanVerifier{tr: tr, timeout: 20 * time.Millisecond}
+			if got := w.checkTrial(context.Background()); got != test.ok || calls != test.calls {
 				t.Fatal(got, calls)
 			}
 		})
@@ -186,16 +186,76 @@ func TestTrialAbortNeverWaitsForMainLock(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopSignalsTrialBeforeWaitingForCleanup(t *testing.T) {
+	for _, action := range []string{"vpn-off", "shutdown"} {
+		t.Run(action, func(t *testing.T) {
+			a, err := NewWithPort(t.TempDir(), DefaultProxyPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.trial = &keenetic.Trial{}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a.cancelTrial = cancel
+			req := panelAction(t, command{Action: "stop"})
+			req.Host, req.RemoteAddr = "127.0.0.1:8088", "127.0.0.1:1234"
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			a.mu.Lock() // a trial owns this lock through gate removal
+			go func() {
+				defer close(done)
+				if action == "shutdown" {
+					a.Shutdown()
+				} else {
+					a.ServeHTTP(w, req)
+				}
+			}()
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+				t.Error("stop blocked behind the trial before cancelling it")
+			}
+			select {
+			case <-done:
+				t.Error("stop returned before cleanup")
+			default:
+			}
+			a.mu.Unlock()
+			<-done
+			if action == "vpn-off" && w.Code != http.StatusOK {
+				t.Fatal("emergency stop failed", w.Code)
+			}
+		})
+	}
+}
+
+func TestStaleStopCannotInterruptNewTrial(t *testing.T) {
+	a, err := NewWithPort(t.TempDir(), DefaultProxyPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.cancelTrial = cancel
+	for _, c := range []command{{Action: "stop", RunID: "previous"}, {Action: "stop", CancelPending: true}} {
+		w := httptest.NewRecorder()
+		a.panel(w, panelAction(t, c))
+		if w.Code != http.StatusConflict || ctx.Err() != nil {
+			t.Fatal("stale stop affected the next trial", w.Code)
+		}
+	}
+}
+
 func TestProviderModeRouter(t *testing.T) {
 	a := &app{trial: &keenetic.Trial{}}
 	a.trial.UseProfiles()
 	for _, format := range []string{"Xray JSON", "YAML", "VLESS"} {
 		sub := &subs.Subscription{Format: format, Kind: "url", SplitRU: true}
 		a.policy(sub)
-		if !a.eligibleHome(sub) || sub.SplitRU || sub.NativeXray != (format == "Xray JSON") || sub.ProviderRules != sub.NativeXray {
+		if !a.eligibleHome(sub) || sub.SplitRU != (format != "Xray JSON") || sub.NativeXray != (format == "Xray JSON") || sub.ProviderRules != sub.NativeXray {
 			t.Fatal(format)
 		}
-		sub.SplitRU = true
+		sub.SplitRU = !sub.SplitRU
 		if a.eligibleHome(sub) {
 			t.Fatal("old policy admitted")
 		}

@@ -16,11 +16,12 @@ func (a *app) policy(s *subs.Subscription) {
 	if a.trial == nil {
 		return
 	}
-	s.SplitRU = !a.trial.Profiles()
 	if a.trial.Profiles() {
 		s.NativeXray = s.Kind == "url" && s.Format == "Xray JSON"
 		s.ProviderRules = s.NativeXray
 	}
+	// Non-JSON subscriptions still use Mihomo on an Xray-capable router.
+	s.SplitRU = !a.trial.Profiles() || !s.NativeXray
 }
 func (a *app) eligibleHome(s *subs.Subscription) bool {
 	if a.trial == nil || a.trial.LocalOnly() || s == nil || s.RelayID != "" {
@@ -30,25 +31,47 @@ func (a *app) eligibleHome(s *subs.Subscription) bool {
 		return s.SplitRU && !s.NativeXray
 	}
 	native := s.Kind == "url" && s.Format == "Xray JSON"
-	return !s.SplitRU && s.NativeXray == native && s.ProviderRules == native
+	return s.SplitRU == !native && s.NativeXray == native && s.ProviderRules == native
 }
+func (a *app) launchScope() *keenetic.Trial {
+	if a.checkOnly {
+		return keenetic.Local()
+	}
+	return a.trial
+}
+
 func (a *app) nativeRunner(s *subs.Subscription) (probe.Runner, error) {
+	var routing probe.RouteOptions
+	if a.trial != nil && !a.trial.LocalOnly() {
+		routing = a.networkSettings().effective()
+	}
+	return a.nativeRunnerFor(s, routing)
+}
+
+func (a *app) nativeRunnerFor(s *subs.Subscription, routing probe.RouteOptions) (probe.Runner, error) {
 	if a.trial == nil {
 		return probe.XrayFor(a.dir, s.ID, s.ProviderRules)
 	}
-	r := probe.ProfileRunner(a.trial.LocalOnly())
+	scope := a.launchScope()
+	r := probe.ProfileRunner(scope.LocalOnly())
 	if !a.trial.Profiles() || !r.Installed() {
 		return r, probe.ErrXray
 	}
-	if err := a.trial.BeforeStart(); err != nil {
+	if err := scope.BeforeStart(); err != nil {
 		return r, err
 	}
-	return r, nil
+	if !a.trial.LocalOnly() {
+		r.Routing = routing
+	}
+	return r.WithProfileGeo(a.dir, s.ID, s.ProviderRules)
 }
 
 // Use a dedicated store and a separately named Mihomo process.
 func (a *app) EnableTrial(t *keenetic.Trial) error {
 	a.trial = t
+	if t.Profiles() && !t.LocalOnly() {
+		a.restoreCaptureStatus()
+	}
 	a.openNetwork = a.launchNetwork
 	for i := range a.lib.Items {
 		s := &a.lib.Items[i]
@@ -68,23 +91,28 @@ func (a *app) EnableTrial(t *keenetic.Trial) error {
 	}
 	core := probe.GatewayRunner()
 	core.LocalOnly = t.LocalOnly()
-	core.SplitRU = !t.Profiles()
+	// This runner only launches Mihomo. Validate its pinned MRS files on
+	// launch, without blocking Xray-only installs when they are missing.
+	core.SplitRU = true
 	if !t.Profiles() {
 		if err := core.CheckRules(); err != nil {
 			return err
 		}
 	}
 	a.run = func(ctx context.Context, nodes []subs.Node) ([]probe.Result, error) {
-		if e := t.BeforeStart(); e != nil {
+		if e := a.launchScope().BeforeStart(); e != nil {
 			return nil, e
 		}
 		return core.Measure(ctx, nodes)
 	}
 	a.start = func(ctx context.Context, n subs.Node, port int, expires int64) (probe.Session, probe.Result, error) {
-		if e := t.BeforeStart(); e != nil {
+		scope := a.launchScope()
+		if e := scope.BeforeStart(); e != nil {
 			return nil, probe.Result{}, e
 		}
-		return core.Start(ctx, n, port, expires)
+		runner := core
+		runner.LocalOnly = scope.LocalOnly()
+		return runner.Start(ctx, n, port, expires)
 	}
 	return nil
 }
@@ -109,14 +137,14 @@ func (a *app) homeTrial(w http.ResponseWriter, r *http.Request, c command) {
 	trial, err := trialScope(a.trial, r, c.Text)
 	if c.Text == tunConsent {
 		if err != nil || !a.canTestTUN(s, c.ID) {
-			send(w, 409, obj{"error": "Для TUN откройте панель по HTTPS с нужного устройства, остановите VPN и выберите профиль Xray."})
+			send(w, 409, obj{"error": "Для TUN откройте панель по HTTPS с нужного устройства, остановите VPN и выберите совместимый профиль."})
 			return
 		}
 		a.tunTrial(w, r, trial, s)
 		return
 	}
-	if err != nil || !a.eligibleHome(s) || !a.active() || c.ID != s.Selected || !canProbe(s) || a.conn.viaRelay {
-		send(w, 409, obj{"error": "Сначала проверьте профиль на роутере."})
+	if err != nil || !a.eligibleHome(s) || s.NativeXray || a.active() || c.ID == "" || c.ID != s.Selected || !canProbe(s) {
+		send(w, 409, obj{"error": "Для теста TProxy выберите профиль Mihomo и выключите VPN."})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
@@ -129,31 +157,34 @@ func (a *app) homeTrial(w http.ResponseWriter, r *http.Request, c command) {
 		fail("Срок подписки заканчивается. Тест отменён.")
 		return
 	}
-	// Revalidate provider access before any packet from LAN can enter the tunnel.
-	var profile subs.Profile
-	for _, p := range s.Profiles {
-		if p.ID == s.Selected {
-			profile = p
-			break
-		}
-	}
-	if nodes, e := a.verifiedNodes(ctx, s, profile); e != nil || nodes == nil || s.Expires != a.conn.expires || !canProbe(s) {
+	// A short trial owns its own process. It cannot adopt a diagnostic
+	// listener. sessionAction verifies the subscription before launch.
+	before := *s
+	changed, _, startErr := a.sessionAction(ctx, s, command{Action: "start", ID: c.ID})
+	if changed && !transientCheck("probe", &before, s) {
 		a.lib.Revision = subs.ID()
 		if e := a.lib.Save(a.dir); e != nil {
 			fail(errDisk.Error())
 			return
 		}
-		fail("Проверьте подписку и срок действия. Тест отменён.")
+	}
+	if startErr != nil {
+		fail(startErr.Error())
 		return
 	}
+	if !a.active() || a.conn.viaRelay || !canProbe(s) || s.Expires > 0 && s.Expires < time.Now().Unix()+90 {
+		fail("Не удалось подтвердить профиль или срок подписки. Тест отменён.")
+		return
+	}
+	gateway, isGateway := a.conn.core.(probe.GatewaySession)
 	check := func(ctx context.Context) bool {
-		if !a.conn.core.Alive() {
+		if !isGateway || !gateway.Alive() {
 			return false
 		}
 		// The kernel lease gives a running trial four seconds. Check both
 		// paths concurrently so a slow exit cannot starve the WAN check.
-		_, ok := healthyPaths(ctx, a.conn.core, trialDirectOK)
-		return ok
+		_, ok := healthyPaths(ctx, gateway, trialDirectOK)
+		return ok && verifyGatewayPath(ctx, gateway) == nil && ctx.Err() == nil
 	}
 	if !check(ctx) {
 		fail("Не подтверждён доступ через VPN или напрямую. Перехват не включался.")

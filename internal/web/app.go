@@ -4,9 +4,11 @@ import (
 	"beam2pk/internal/probe"
 	"beam2pk/internal/router/keenetic"
 	"beam2pk/internal/subs"
+	"beam2pk/internal/update"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -15,32 +17,55 @@ import (
 	"time"
 )
 
-var Version = "0.20.5-dev"
+var Version = "0.21.0"
 
 type app struct {
-	boot        *bootIdentity
-	openNetwork networkLauncher
-	share       shareController
-	history     []event
-	vpn         *homeVPN
-	trial       *keenetic.Trial
-	trialMu     sync.Mutex
-	cancelTrial context.CancelFunc
-	cancelRetry context.CancelFunc
-	port        int
-	conn        connection
-	start       startFunc
-	closing     bool
-	started     time.Time
-	draft       *draft
-	mu          sync.Mutex
-	dir         string
-	lib         subs.Library
-	live        map[string]sample
-	run         measureFunc
-	fetch       func(context.Context, subs.Source) (subs.Subscription, error)
+	ndm             ndmStats
+	checkOnly       bool // under mu, confines diagnostic launches to loopback
+	boot            *bootIdentity
+	clockJob        checks // only while waiting for the LAN certificate's validity window
+	clockRun        string // independently cancellable while SSH is the only access
+	openNetwork     networkLauncher
+	bindRetry       func(context.Context, *homeVPN) error // nil uses the current router's device binding
+	share           shareController
+	history         []event
+	lastFault       *fault
+	lastConfirmedAt int64 // last admitted VPN check in this process, never proof of current access
+	vpn             *homeVPN
+	trial           *keenetic.Trial
+	trialMu         sync.Mutex
+	deviceMu        sync.Mutex
+	settingsMu      sync.Mutex // password and sharing writes must not overlap a backup
+	metricsMu       sync.Mutex
+	udpMu           sync.Mutex
+	udpNext         time.Time // guarded by mu, shared across sessions
+	serviceNext     time.Time // shared budget for manual HTTPS/WebSocket diagnostics
+	usage           keenetic.Usage
+	cancelTrial     context.CancelFunc
+	cancelRetry     context.CancelFunc
+	retryRun        string // protected by trialMu, alongside cancelRetry
+	retryWAN        bool   // same lock, only while verifying the direct path
+	retryActive     bool   // same lock, gates already admitted during this retry
+	cleanupPending  bool   // a failed rollback must not be reported as DIRECT
+	bootStopPending bool   // removal of the persistent permission is not durable yet
+	port            int
+	conn            connection
+	start           startFunc
+	closing         bool
+	updating        bool
+	started         time.Time
+	draft           *draft
+	mu              sync.Mutex
+	dir             string
+	lib             subs.Library
+	live            map[string]sample
+	run             measureFunc
+	fetch           func(context.Context, subs.Source) (subs.Subscription, error)
 }
 type command struct {
+	Member                            int
+	CancelPending                     bool   `json:"cancelPending,omitempty"`
+	RunID                             string `json:"runID,omitempty"`
 	Options                           *networkOptions
 	Reconnect                         bool
 	Device                            bool
@@ -74,6 +99,7 @@ func NewWithPort(dir string, port int) (*app, error) {
 // Serialize only the fields displayed by the panel. Keep raw profiles, nodes
 // and per-probe candidates out of the response.
 type profileView struct {
+	Aliases       []int          `json:"aliases,omitempty"`
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
 	Country       string         `json:"country"`
@@ -95,42 +121,91 @@ type profileView struct {
 	Tested        int64          `json:"tested"`
 	Passed        int            `json:"passed"`
 	Session       bool           `json:"session"`
+	Partial       bool           `json:"partial,omitempty"`
 }
 
+// Published options and per-probe error maps are immutable snapshots. Keep
+// them that way: the HTTP encoder runs after the watchdog lock is released.
 func (a *app) state() obj {
+	return a.stateWithConnection(a.connectionState())
+}
+
+func (a *app) stateWithConnection(connection obj) obj {
 	list := make([]obj, 0, len(a.lib.Items))
 	for _, s := range a.lib.Items {
 		list = append(list, obj{"id": s.ID, "title": s.Title, "kind": s.Kind, "status": s.Status(), "count": len(s.Profiles), "format": s.Format})
 	}
-	data := obj{"profileRouting": a.trial.Profiles(), "router": a.trial != nil, "localOnly": a.trial.LocalOnly(), "version": Version, "revision": a.lib.Revision, "library": list, "proxy": a.connectionState()}
+	data := obj{"profileRouting": a.trial.Profiles(), "router": a.trial != nil, "localOnly": a.trial.LocalOnly(), "version": Version, "revision": a.lib.Revision, "library": list, "proxy": connection}
 	data["sharing"] = a.trial.Profiles() && !a.trial.LocalOnly()
 	data["bootResume"] = a.boot != nil
+	if a.clockJob != nil {
+		data["waitingForClock"] = true
+		data["pendingBoot"] = a.clockRun != ""
+		data["clockStopped"] = !a.clockJob.Alive()
+	}
 	s := a.lib.Current()
 	if s == nil {
 		return data
 	}
+	now := time.Now().Unix()
+	recent := a.recentSamples(s, now)
+	// Show an existing single-exit profile label when one is available.
+	// Send only indices in this revision, never endpoints or credentials.
+	var aliases map[int]int
+	if hasGroups(*s) {
+		aliases = make(map[int]int)
+		for i, p := range s.Profiles {
+			if len(p.Members) == 1 && aliases[p.Members[0]] == 0 {
+				aliases[p.Members[0]] = i + 1
+			}
+		}
+	}
 	profiles := make([]profileView, len(s.Profiles))
 	for i, p := range s.Profiles {
-		v := a.recent(s, p.ID)
+		v := recent[p.ID]
 		profiles[i] = profileView{
 			ID: p.ID, Name: p.Name, Country: p.Country, Favorite: p.Favorite, Members: len(p.Members),
 			Network: strings.ToUpper(p.Network), Security: p.Security, MS: v.MS, Ping: v.ApproxMS(),
 			ViaRelay: v.ViaRelay, RelayEligible: eligible(p), Backup: v.Backup, HTTPStatus: v.HTTPStatus,
 			Omitted: v.Omitted, Problem: v.Problem, OnlyDirect: v.OnlyDirect, DirectProblem: v.DirectProblem,
-			Issues: v.Issues, Tested: v.At, Passed: v.Passed, Session: v.Session,
+			Issues: v.Issues, Tested: v.At, Passed: v.Passed, Session: v.Session, Partial: v.Partial,
+		}
+		if len(p.Members) > 1 && len(aliases) > 0 {
+			var positions []int
+			for j, idx := range p.Members {
+				if alias := aliases[idx]; alias != 0 {
+					if positions == nil {
+						positions = make([]int, len(p.Members))
+					}
+					positions[j] = alias
+				}
+			}
+			profiles[i].Aliases = positions
 		}
 	}
 	var hasXray bool
 	if a.trial.Profiles() {
-		hasXray = probe.ProfileRunner(false).Installed()
+		hasXray = s.NativeXray && probe.ProfileRunner(false).Installed()
+		if !a.trial.LocalOnly() {
+			route := a.networkSettings().effective()
+			data["probeRouting"] = route.Mode
+			if route.Mode == "services" || route.Mode == "smart" {
+				data["probeCategories"] = route.Presets
+				data["probeAddressCount"] = len(route.VPN)
+			}
+		}
 	} else {
 		hasXray = probe.Xray().Installed()
 	}
-	data["current"] = obj{"id": s.ID, "title": s.Title, "format": s.Format, "kind": s.Kind, "selected": s.Selected, "status": s.Status(), "connected": false, "profiles": profiles, "used": s.Used, "total": s.Total, "expires": s.Expires, "updated": s.Updated, "checked": s.Checked, "interval": s.Interval, "skipped": s.Skipped, "duplicates": s.Duplicates, "notice": s.Notice, "xrayJSON": s.Source.XrayJSON, "hasHWID": s.Source.HWID != "", "relay": s.RelayID, "splitRU": s.SplitRU, "nativeXray": s.NativeXray, "providerRules": s.ProviderRules, "hasXray": hasXray}
-	data["now"] = time.Now().Unix()
+	data["current"] = obj{"id": s.ID, "title": s.Title, "format": s.Format, "kind": s.Kind, "selected": s.Selected, "member": s.Member, "status": s.Status(), "connected": false, "profiles": profiles, "used": s.Used, "total": s.Total, "expires": s.Expires, "updated": s.Updated, "checked": s.Checked, "interval": s.Interval, "skipped": s.Skipped, "duplicates": s.Duplicates, "notice": s.Notice, "xrayJSON": s.Source.XrayJSON, "hasHWID": s.Source.HWID != "", "relay": s.RelayID, "splitRU": s.SplitRU, "nativeXray": s.NativeXray, "providerRules": s.ProviderRules, "hasXray": hasXray}
+	data["current"].(obj)["usageKnown"] = s.UsageKnown
+	if !s.NativeXray && a.trial.Profiles() {
+		data["current"].(obj)["hasMihomo"] = probe.GatewayRunner().Installed()
+	}
+	data["now"] = now
 	data["lifetime"] = lifetime
 	data["probe"] = canProbe(s)
-	if data["proxy"].(obj)["confirmed"] == true {
+	if view := data["proxy"].(obj); view["confirmed"] == true && view["route"] == "PROXY" {
 		data["current"].(obj)["connected"] = true
 	}
 	return data
@@ -170,37 +245,45 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/api/diagnostics" {
-		if !a.mu.TryLock() {
-			send(w, 409, obj{"error": "Идёт проверка. Обновите сводку после её завершения."})
-			return
-		}
-		result := a.diagnostics()
-		tun := a.vpn != nil && a.vpn.link != nil && (a.vpn.network != nil && a.vpn.network.Mode == "tun" || a.vpn.network == nil && a.vpn.tunClient.IsValid())
-		router := a.trial != nil
-		a.mu.Unlock()
-		if router {
-			addMetrics(r.Context(), result, tun)
-		}
-		send(w, 200, result)
+		code, result := a.diagnosticSnapshot(r.Context())
+		send(w, code, result)
 		return
 	}
 	if r.Method == "GET" && r.URL.Path != "/api/state" {
 		serveAsset(w, r)
 		return
 	}
+	if r.Method == "GET" && r.Header.Get("X-Beam2PK-Status") == "live" {
+		a.serveLiveStatus(w, r)
+		return
+	}
 	if r.Method == "GET" {
-		a.mu.Lock()
-		defer a.mu.Unlock()
+		if !a.mu.TryLock() {
+			// A provider request can own a.mu for the whole retry budget.
+			// Only the new UI opts into a short, session-scoped response.
+			// Do not inspect the library or provisional core outside a.mu.
+			if r.Header.Get("X-Beam2PK-Status") == "brief" {
+				a.trialMu.Lock()
+				run, wan := a.retryRun, a.retryWAN
+				if a.retryActive {
+					run = ""
+				}
+				a.trialMu.Unlock()
+				if run != "" {
+					send(w, 200, obj{"version": Version, "proxy": obj{"restoring": true, "runID": run, "checkingWAN": wan}})
+					return
+				}
+			}
+			a.mu.Lock()
+		}
 		a.expireDraft()
-		send(w, 200, a.state())
+		view := a.state()
+		a.mu.Unlock()
+		send(w, 200, view)
 		return
 	}
 	if a.trial != nil && r.Method == "POST" && r.URL.Path == "/api/trial-stop" && r.Header.Get("X-Beam2PK") == "1" && r.Header.Get("Content-Type") == "application/json" {
-		a.trialMu.Lock()
-		if a.cancelTrial != nil {
-			a.cancelTrial()
-		}
-		a.trialMu.Unlock()
+		a.interruptTrial()
 		send(w, 200, obj{"requested": true})
 		return
 	}
@@ -209,82 +292,160 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var c command
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*subs.MaxBody+16384)).Decode(&c) != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*subs.MaxBody+16384))
+	// Stale clients must not silently downgrade an unsupported launch mode.
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&c) != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		send(w, 400, obj{"error": "Проверьте данные и размер импорта"})
 		return
 	}
+	code, reply := a.runCommand(w, r, c)
+	if reply != nil {
+		send(w, code, reply)
+	}
+}
+
+// A slow LAN client must not hold up the next firewall lease renewal.
+// Only the short trial (streaming) and installer write their own responses.
+// Neither can run while a home gateway is active.
+func (a *app) runCommand(w http.ResponseWriter, r *http.Request, c command) (int, obj) {
+	var interrupted bool
 	if c.Action == "stop" {
-		a.interruptRetry()
+		// The loopback --vpn-off command is unconditional. A browser
+		// stop or cancellation of a pending run cannot own a new trial.
+		if r.TLS == nil && c.RunID == "" && !c.CancelPending {
+			a.interruptTrial()
+		}
+		interrupted = a.interruptRetry(c.RunID, c.CancelPending)
 		a.mu.Lock()
 	} else if !a.mu.TryLock() {
-		send(w, 409, obj{"error": "Операция уже выполняется"})
-		return
+		return 409, obj{"error": "Операция уже выполняется"}
 	}
 	defer a.mu.Unlock()
-	if a.closing {
-		send(w, 503, obj{"error": "Панель закрывается."})
-		return
+	if a.closing || a.updating && c.Action != "stop" {
+		return 503, obj{"error": "Панель закрывается."}
+	}
+	if c.RunID != "" && c.RunID != a.currentRun() {
+		// The retry can close its own gates and disarm the marker in
+		// response to our cancellation before we acquire a.mu. Acknowledge
+		// only that exact run, never an old tab or an uncertain cleanup.
+		if interrupted && a.currentRun() == "idle" && !a.cleanupPending && !a.bootStopPending {
+			return 200, a.state()
+		}
+		if c.Action == "stop" && c.CancelPending && a.currentRun() == "idle" {
+			return 409, obj{"error": "Ожидание уже завершилось. Статус обновлён.", "state": a.state(), "stale": true}
+		}
+		return 409, obj{"error": "Подключение уже изменилось. Проверьте текущий статус.", "state": a.state(), "stale": true}
+	}
+	if c.Action == "stop" && c.CancelPending && a.clockRun == "" && (a.vpn == nil || a.vpn.link != nil) {
+		return 409, obj{"error": "Ожидание уже завершилось. Статус обновлён.", "state": a.state(), "stale": true}
 	}
 	if c.Revision != a.lib.Revision && c.Action != "stop" {
-		send(w, 409, obj{"error": "Состояние изменилось в другой вкладке. Обновите страницу."})
-		return
+		return 409, obj{"error": "Настройки изменились. Проверьте обновлённые данные.", "state": a.state(), "stale": true}
 	}
 	a.expireDraft()
+	// Stop does not edit the subscription. Release the gates immediately,
+	// without cloning the entire catalog or starting a health check.
+	if c.Action == "stop" {
+		if _, _, err := a.sessionAction(r.Context(), a.lib.Current(), c); err != nil {
+			return 400, obj{"error": err.Error(), "state": a.state()}
+		}
+		return 200, a.state()
+	}
+	if a.trial != nil && !a.trial.LocalOnly() && update.MaintenanceActive() {
+		return 409, obj{"error": "Идёт обслуживание панели. Дождитесь окончания обновления."}
+	}
+	if a.clockRun != "" {
+		return 409, obj{"error": "Роутер ждёт синхронизации времени. Чтобы изменить настройки сейчас, отмените восстановление VPN."}
+	}
+	if a.clockJob != nil && c.Action != "checkDetached" {
+		return 409, obj{"error": "Роутер ждёт синхронизации времени для HTTPS. VPN выключен. Проверьте часы и работу cron."}
+	}
+	if c.Action == "checkDetached" {
+		if !a.cleanupPending || a.vpn != nil || a.conn.core != nil || a.trial == nil {
+			return 409, obj{"error": "Обновите статус подключения.", "state": a.state()}
+		}
+		if err := a.trial.CheckDetached(); err != nil {
+			return 409, obj{"error": "Остались временные правила или роутер не дал прочитать их. Ничего не удалено."}
+		}
+		const message = "Временные правила не обнаружены. Проверьте доступ в интернет перед запуском VPN."
+		if a.disarmBoot() != nil || a.storeCaptureStatus("INACTIVE", message) != nil {
+			return 500, obj{"error": errDisk.Error()}
+		}
+		a.cleanupPending = false
+		a.conn.message = message
+		a.record(message)
+		return 200, a.state()
+	}
+	if a.cleanupPending {
+		return 409, obj{"error": keenetic.ErrCleanup.Error(), "state": a.state()}
+	}
+	if a.bootStopPending {
+		return 409, obj{"error": errBootStop.Error(), "state": a.state()}
+	}
 	if c.Action == "update" {
 		a.updatePanel(w, r, c)
-		return
+		return 0, nil
 	}
 	if a.vpn != nil && c.Action == "recheck" {
-		a.checkHome(r.Context(), a.vpn, true)
-		send(w, 200, a.state())
-		return
+		ctx := r.Context()
+		if a.vpn.link != nil {
+			// A tab closing midway through a manual check is not a WAN
+			// failure. Bound the check and optional repair independently.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer cancel()
+		}
+		a.checkHome(ctx, a.vpn, true)
+		return 200, a.state()
 	}
-	a.active()
-	if a.vpn != nil && a.vpn.link == nil && c.Action != "stop" {
-		send(w, 409, obj{"error": "Отмените переподключение перед изменением профиля."})
-		return
+	// active may transition a running gateway into a saved WAN wait.
+	// Authorize this command from one snapshot under the same lock. A
+	// second refresh below the pending guard could bypass that guard.
+	active := a.active()
+	if a.cleanupPending {
+		return 409, obj{"error": keenetic.ErrCleanup.Error(), "state": a.state()}
+	}
+	if a.vpn != nil && a.vpn.link == nil {
+		return 409, obj{"error": "Отмените переподключение перед изменением профиля."}
 	}
 	if c.Action == "trial" {
+		if a.trial == nil || a.trial.LocalOnly() || c.Options != nil {
+			return 400, obj{"error": errAction.Error()}
+		}
 		if a.vpn != nil {
-			send(w, 409, obj{"error": "VPN уже включён. Для теста сначала выключите его."})
-			return
+			return 409, obj{"error": "VPN уже включён. Для теста сначала выключите его."}
 		}
 		a.homeTrial(w, r, c)
-		return
+		return 0, nil
 	}
-	if a.trial != nil && (c.Action == "engine" || c.Action == "routing" || c.Action == "relay") {
-		send(w, 400, obj{"error": "Маршрутизация на роутере задаётся режимом запуска и профилем подписки."})
-		return
+	if c.Action == "engine" || c.Action == "routing" || c.Action == "relay" {
+		return 400, obj{"error": "Маршрутизация на роутере задаётся режимом запуска и профилем подписки."}
 	}
-	if a.active() && c.Action != "homeStart" && c.Action != "stop" && c.Action != "recheck" && c.Action != "favorite" && c.Action != "discard" && !(c.Action == "delete" && c.ID != a.lib.Active) {
-		send(w, 409, obj{"error": "Сначала остановите локальный прокси."})
-		return
+	if active && c.Action != "recheck" && c.Action != "favorite" && c.Action != "discard" && !(c.Action == "delete" && c.ID != a.lib.Active) {
+		return 409, obj{"error": "Сначала выключите VPN."}
 	}
 	switch c.Action {
 	case "preview":
 		v, err := a.preview(r.Context(), c)
 		if err != nil {
-			send(w, 400, obj{"error": err.Error()})
-			return
+			return 400, obj{"error": err.Error()}
 		}
-		send(w, 200, v)
-		return
+		return 200, v
 	case "discard":
 		if a.draft != nil && a.draft.item.ID == c.ID {
 			a.draft = nil
 		}
-		send(w, 200, obj{"discarded": true})
-		return
+		return 200, obj{"discarded": true}
 	}
 	l := a.lib
+	// Copy the subscription records for rollback. Existing profile slices
+	// stay read-only until an action edits an individual profile.
 	l.Items = slices.Clone(l.Items)
-	if s := l.Current(); s != nil {
-		s.Profiles = slices.Clone(s.Profiles)
-	}
 	var change bool
 	var drop string
 	var e error
-	if !a.active() && c.Action != "favorite" && c.Action != "discard" {
+	if !active && c.Action != "favorite" && c.Action != "discard" {
 		a.conn.message = ""
 	}
 	if c.Action == "networkStart" {
@@ -292,8 +453,16 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 	} else if c.Action == "tunStart" {
 		change, drop, e = a.startClientTUN(r, l.Current(), c)
 	} else if c.Action == "homeStart" {
+		if s := l.Current(); s == nil || s.NativeXray || c.Options != nil {
+			return 400, obj{"error": errAction.Error()}
+		}
 		change, drop, e = a.startHome(r.Context(), l.Current(), c, nil)
-	} else if c.Action == "autoStart" || c.Action == "start" || c.Action == "stop" || c.Action == "recheck" {
+	} else if c.Action == "diagnose" {
+		change, drop, e = a.localDiagnostic(r.Context(), l.Current(), c)
+		if e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, errAction) {
+			a.noteFailure(e)
+		}
+	} else if c.Action == "recheck" {
 		change, drop, e = a.sessionAction(r.Context(), l.Current(), c)
 	} else if c.Action == "probeDirect" {
 		change, drop, e = a.measureRoutes(r.Context(), l.Current(), c.ID, false)
@@ -302,9 +471,34 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 	} else {
 		change, drop, e = a.apply(r.Context(), &l, c)
 	}
+	// Failed network preflight can carry a new denial or expiry. Commit only
+	// that result, never a partially started gateway or a changed selection.
+	if e != nil && c.Action == "networkStart" && a.conn.core == nil && a.vpn == nil {
+		if !a.cleanupPending && !errors.Is(e, context.Canceled) {
+			a.noteFailure(e)
+			a.conn.message = recoveryHint(e)
+		}
+		if s := l.Current(); change && s != nil && s.Access == "unknown" {
+			if !transientCheck(c.Action, a.lib.Current(), s) {
+				l.Revision = subs.ID()
+				if l.Save(a.dir) != nil {
+					e = errDisk
+				}
+			}
+			a.lib = l
+		}
+	}
 	if e != nil {
-		send(w, 400, obj{"error": e.Error(), "state": a.state()})
-		return
+		reply := obj{"error": e.Error(), "state": a.state()}
+		if a.cleanupPending {
+			reply["error"] = keenetic.ErrCleanup.Error()
+			return 409, reply
+		}
+		var issue *probe.RouteIssue
+		if c.Action == "networkStart" && errors.As(e, &issue) {
+			reply["routeIssue"] = issue
+		}
+		return 400, reply
 	}
 	var warning string
 	// Keep transient probes and usage counters in memory. Persist denials,
@@ -315,13 +509,20 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 	if change {
 		l.Revision = subs.ID()
 		if l.Save(a.dir) != nil {
-			a.stop("Ошибка записи. Прокси остановлен.")
-			a.live = nil
-			if s := l.Current(); s != nil && (c.Action == "import" || c.Action == "commit" || (c.Action == "check" || c.Action == "autoStart") && drop != "" && s.Provider != drop) {
+			// A failed edit to the cloned catalog must not tear down the
+			// existing gateway. Starts and access changes still fail open.
+			if c.Action != "favorite" && !(c.Action == "delete" && c.ID != a.lib.Active) {
+				a.stop("Ошибка записи. Подключение остановлено.")
+				a.live = nil
+			}
+			if s := l.Current(); s != nil && (c.Action == "import" || c.Action == "commit" || c.Action == "check" && drop != "" && s.Provider != drop) {
 				subs.RemoveProvider(a.dir, s.Provider)
 			}
-			send(w, 500, obj{"error": errDisk.Error()})
-			return
+			if a.cleanupPending {
+				return 500, obj{"error": keenetic.ErrCleanup.Error(), "state": a.state()}
+			}
+			a.noteFailure(errDisk)
+			return 500, obj{"error": errDisk.Error(), "state": a.state()}
 		}
 		if c.Action == "delete" && probe.RemoveGeo(a.dir, c.ID) != nil {
 			warning = "Подписка удалена. Осталась локальная копия геобаз."
@@ -339,7 +540,12 @@ func (a *app) panel(w http.ResponseWriter, r *http.Request) {
 	if warning != "" {
 		info["warning"] = warning
 	}
-	send(w, 200, info)
+	return 200, info
+}
+
+func (a *app) fetchSubscription(ctx context.Context, source subs.Source) (subs.Subscription, error) {
+	item, err := a.fetch(ctx, source)
+	return item, subs.FetchError(err)
 }
 
 var errDisk = errors.New("Не удалось сохранить данные. Проверьте свободное место и права записи.")
@@ -388,9 +594,6 @@ func (a *app) apply(ctx context.Context, l *subs.Library, c command) (bool, stri
 				l.Items = slices.Delete(l.Items, i, i+1)
 				if item.ID == l.Active {
 					l.Active = ""
-					if len(l.Items) > 0 {
-						l.Active = l.Items[0].ID
-					}
 				}
 				return true, item.Provider, nil
 			}
@@ -469,8 +672,16 @@ func (a *app) apply(ctx context.Context, l *subs.Library, c command) (bool, stri
 		for i, p := range s.Profiles {
 			if p.ID == c.ID {
 				if c.Action == "select" {
-					s.Selected = p.ID
+					if _, ok := memberIndex(p, c.Member); !ok {
+						return false, "", errMember
+					}
+					s.Selected, s.Member = p.ID, c.Member
+					delete(a.live, p.ID)
+					if s.Notice == chooseAgain || s.Notice == formatChanged {
+						s.Notice = ""
+					}
 				} else {
+					s.Profiles = slices.Clone(s.Profiles)
 					s.Profiles[i].Favorite = !p.Favorite
 				}
 				return true, "", nil
@@ -490,7 +701,7 @@ func (a *app) apply(ctx context.Context, l *subs.Library, c command) (bool, stri
 		default:
 			return false, "", errAction
 		}
-		v, e := a.fetch(ctx, source)
+		v, e := a.fetchSubscription(ctx, source)
 		if ctx.Err() != nil {
 			return false, "", errors.New("Обновление отменено.")
 		}
@@ -503,23 +714,30 @@ func (a *app) apply(ctx context.Context, l *subs.Library, c command) (bool, stri
 			}
 		}
 		if e != nil {
+			a.noteFailure(e)
 			failure(s, e)
 			return true, "", nil
 		}
-		if s.NativeXray && v.Format != "Xray JSON" {
-			return false, "", errors.New("Чтобы сменить формат, сначала выберите Mihomo.")
+		// Only an explicit return from /json may leave a native profile.
+		restoreFormat := c.ID == "original" && s.Source.XrayJSON && a.trial.Profiles()
+		if (s.NativeXray && v.Format != "Xray JSON" && !restoreFormat) || (!sameFormat(v.Format, s.Format) && source.XrayJSON == s.Source.XrayJSON) {
+			return false, "", errors.New("Формат подписки изменился. Сохранён прежний список. Для другого формата добавьте подписку отдельно.")
 		}
-		retainChoices(s, &v, now)
+		saved, err := s.ProviderNodes(a.dir)
+		if err != nil {
+			// A temporary USB read failure cannot prove that the selected
+			// endpoint disappeared. Do not replace the only known catalog.
+			return false, "", errLocalCatalog
+		}
+		retainChoices(s, &v, saved, now)
 		if a.trial != nil {
 			a.policy(&v)
-			// Reuse a verified generation only when the ordered endpoints are
-			// identical. New profile metadata still takes effect atomically.
-			if saved, err := s.ProviderNodes(a.dir); err == nil && sameNodes(saved, v.Nodes) {
+			if v.NativeXray != s.NativeXray {
+				v.Selected, v.Member = "", 0
+				v.Notice = formatChanged
+			}
+			if reuseNodes(saved, &v) {
 				v.Provider = s.Provider
-				v.Nodes = nil
-				for i := range v.Profiles {
-					v.Profiles[i].XrayJSON = nil
-				}
 				*s = v
 				return true, "", nil
 			}
@@ -536,18 +754,18 @@ func (a *app) apply(ctx context.Context, l *subs.Library, c command) (bool, stri
 
 func transientCheck(action string, old, next *subs.Subscription) bool {
 	switch action {
-	case "probe", "probeDirect", "autoStart", "start", "recheck", "homeStart", "tunStart", "networkStart":
+	case "probe", "probeDirect", "diagnose", "recheck", "homeStart", "tunStart", "networkStart":
 	default:
 		return false
 	}
-	return old != nil && next != nil && old.ID == next.ID && old.Provider == next.Provider && old.Selected == next.Selected &&
+	return old != nil && next != nil && old.ID == next.ID && old.Provider == next.Provider && old.Selected == next.Selected && old.Member == next.Member &&
 		old.Revoked == next.Revoked && old.Expires == next.Expires && old.Access == next.Access &&
 		old.Notice == next.Notice && old.Total == next.Total
 }
 
 // Keep preferences by human-readable identity across an authenticated refresh.
 // Never transfer a node's previous success to a rotated connection.
-func retainChoices(s, v *subs.Subscription, now int64) {
+func retainChoices(s, v *subs.Subscription, nodes []subs.Node, now int64) {
 	v.ID = s.ID
 	v.Title = s.Title
 	v.NativeXray = s.NativeXray
@@ -555,24 +773,35 @@ func retainChoices(s, v *subs.Subscription, now int64) {
 	v.SplitRU = s.SplitRU
 	v.Checked = now
 	v.Updated = now
-	old := make(map[string]subs.Profile, len(s.Profiles))
+	v.Selected, v.RelayID, v.Member = "", "", 0
+	pairs := pairProfiles(s.Profiles, nodes, v)
 	for _, p := range s.Profiles {
-		old[p.Name] = p
-	}
-	for i, q := range v.Profiles {
-		if p, ok := old[q.Name]; ok && p.Country == q.Country {
-			if v.Selected == q.ID {
-				v.Selected = p.ID
+		if q := pairs[p.Name]; q != nil {
+			// A provider can reuse a label for another endpoint. Do not
+			// transfer its ID, favorite or relay to the replacement.
+			if p.ID == s.Selected {
+				member, ok := matchMember(p, s.Member, nodes, *q, v.Nodes)
+				if !ok {
+					continue
+				}
+				v.Selected, v.Member = p.ID, member
+			} else if len(p.Members) == 1 {
+				if _, ok := matchMember(p, 0, nodes, *q, v.Nodes); !ok {
+					continue
+				}
 			}
-			v.Profiles[i].ID = p.ID
-			v.Profiles[i].Favorite = p.Favorite
-			if p.ID == s.RelayID && eligible(q) {
+			q.ID = p.ID
+			q.Favorite = p.Favorite
+			if p.ID == s.RelayID && eligible(*q) {
 				v.RelayID = p.ID
 			}
-			if p.ID == s.Selected {
-				v.Selected = p.ID
-			}
 		}
+	}
+	if v.Selected == "" && s.Selected != "" {
+		v.Notice = chooseAgain
+	} else if v.Selected == "" && (s.Notice == chooseAgain || s.Notice == formatChanged) {
+		// Refreshing twice does not mean the user made a new choice.
+		v.Notice = s.Notice
 	}
 }
 

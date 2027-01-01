@@ -83,8 +83,14 @@ func copyGeo(src, dst, digest string) error {
 
 // Validate once per user request, not once per profile. No background reads.
 func XrayFor(root, id string, provider bool) (Runner, error) {
-	r := Xray()
-	if !provider {
+	return Xray().WithProfileGeo(root, id, provider)
+}
+
+// Keep the router executable, scope and routing mode. Verify the optional
+// operator-installed pair only for sessions using this subscription's rules.
+func (r Runner) WithProfileGeo(root, id string, provider bool) (Runner, error) {
+	r.assets = ""
+	if !provider || r.Routing.replacesProvider() && r.Routing.Mode != "smart" {
 		return r, nil
 	}
 	dir := geoDir(root, id)

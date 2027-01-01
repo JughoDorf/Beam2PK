@@ -1,10 +1,11 @@
 package subs
 
 import (
+	"bufio"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"go.yaml.in/yaml/v3"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,12 +38,21 @@ func Open(dir string) (Library, error) {
 	if err != nil {
 		return l, err
 	}
-	err = json.NewDecoder(f).Decode(&l)
+	// Validate the whole document before migrating anything. Close the file
+	// before a possible atomic replacement, including on Windows.
+	d := json.NewDecoder(f)
+	var catalog *Library
+	err = d.Decode(&catalog)
+	complete := err == nil && catalog != nil && d.Decode(&struct{}{}) == io.EOF
 	f.Close()
 	if err != nil {
 		return l, err
 	}
-	if len(l.Items) > 0 && l.Current() == nil {
+	if !complete {
+		return l, errors.New("invalid subscription catalog")
+	}
+	l = *catalog
+	if l.Active != "" && l.Current() == nil {
 		return l, errors.New("invalid selection")
 	}
 	// Retire only the built-in entries from versions prior to 0.5.
@@ -51,9 +61,6 @@ func Open(dir string) (Library, error) {
 	if previous != len(l.Items) {
 		if l.Current() == nil {
 			l.Active = ""
-			if len(l.Items) > 0 {
-				l.Active = l.Items[0].ID
-			}
 		}
 		l.Revision = ID()
 		return l, l.Save(dir)
@@ -64,28 +71,55 @@ func (l Library) Save(dir string) error {
 	return atomicWrite(dir, "subs.json", func(f *os.File) error { return json.NewEncoder(f).Encode(l) })
 }
 
+// Profiles and provider records are separate files. A syntactically complete
+// provider can still belong to a smaller generation. Check all indices before
+// any profile is rebound. Multiple aliases may reference the same record.
+func (s *Subscription) membersPresent(count int) bool {
+	for _, profile := range s.Profiles {
+		if len(profile.Members) == 0 {
+			return false
+		}
+		for _, index := range profile.Members {
+			if index < 0 || index >= count {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Stage a new generation before committing its reference in subs.json.
 func (s *Subscription) Stage(dir string) error {
-	if s.Kind == "demo" || len(s.Nodes) == 0 {
+	if s.Kind == "demo" || len(s.Nodes) == 0 || len(s.Nodes) > 1000 || !s.membersPresent(len(s.Nodes)) {
 		return ErrFormat
 	}
-	s.Provider = ID()
-	dst := filepath.Join(dir, s.Provider)
+	next := ID()
+	dst := filepath.Join(dir, next)
 	if e := os.Mkdir(dst, 0700); e != nil {
 		return e
 	}
 	err := atomicWrite(dst, "sub_main.yaml", func(f *os.File) error {
-		enc := yaml.NewEncoder(f)
-		enc.SetIndent(2)
-		if e := enc.Encode(map[string][]Node{"proxies": s.Nodes}); e != nil {
-			return e
+		// JSON flow style is also YAML. Write one node at a time to keep
+		// both the encoder buffer and the next read bounded by record size.
+		w := bufio.NewWriter(f)
+		enc := json.NewEncoder(w)
+		w.WriteString(providerPrefix)
+		for i := range s.Nodes {
+			if i != 0 {
+				w.WriteByte(',')
+			}
+			if err := enc.Encode(recordFor(&s.Nodes[i])); err != nil {
+				return err
+			}
 		}
-		return enc.Close()
+		w.WriteString("]}\n")
+		return w.Flush()
 	})
 	if err != nil {
-		RemoveProvider(dir, s.Provider)
+		RemoveProvider(dir, next)
 	} else {
 		// Profile summaries live in subs.json. Keep connection parameters only in YAML.
+		s.Provider = next
 		s.Nodes = nil
 		for i := range s.Profiles {
 			s.Profiles[i].XrayJSON = nil
@@ -93,6 +127,9 @@ func (s *Subscription) Stage(dir string) error {
 	}
 	return err
 }
+
+const providerPrefix = "{\"proxies\":[\n"
+
 func RemoveProvider(dir, id string) error {
 	if id == "" {
 		return nil

@@ -97,6 +97,59 @@ func TestHomeGroupChecksRealRoute(t *testing.T) {
 	}
 }
 
+func TestBalanceUnusedGroup(t *testing.T) {
+	const main, extra = "balance:main", "balance:extra"
+	for _, mode := range []string{"tproxy", "tun"} {
+		t.Run(mode, func(t *testing.T) {
+			p := nativePlan{
+				load:      map[string]object{main: {"type": "leastLoad"}, extra: {"type": "leastLoad"}},
+				selectors: map[string][]int{main: {0, 1}, extra: {2, 3}},
+				outs:      []object{{"tag": "exit-0-"}, {"tag": "exit-1-"}, {"tag": "exit-2-"}, {"tag": "exit-3-"}},
+				timings:   map[int]int{0: 50, 1: 60},
+				rules:     []object{{"type": "field", "network": "tcp,udp", "outboundTag": main}},
+			}
+			if mode == "tun" {
+				p.pinGroup(0)
+			}
+			build := func() (object, error) {
+				cfg := p.config(nil, []object{{"outboundTag": "exit-0-"}}, "exit-0-")
+				return cfg, p.balance(cfg, "exit-0-", 1)
+			}
+			if _, err := build(); err != nil {
+				t.Fatalf("unreferenced empty group prevented startup: %v", err)
+			}
+			p.timings[2], p.timings[3] = 10, 20
+			cfg, err := build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			routing := cfg["routing"].(object)
+			if mode == "tun" {
+				if cfg["burstObservatory"] != nil || routing["balancers"] != nil {
+					t.Fatal("unused group added background probes")
+				}
+			} else {
+				bal := routing["balancers"].([]object)
+				if len(bal) != 1 || bal[0]["tag"] != main || bal[0]["fallbackTag"] != "exit-0-" ||
+					!slices.Equal(cfg["burstObservatory"].(object)["subjectSelector"].([]string), []string{"exit-0-", "exit-1-"}) {
+					t.Fatal("primary routing or observers changed")
+				}
+			}
+			// A domain-only group is reachable even if it is not the TCP default.
+			p.rules = append([]object{{"type": "field", "domain": []string{"domain:work.invalid"}, "outboundTag": extra}}, p.rules...)
+			cfg, err = build()
+			if err != nil || cfg["routing"].(object)["rules"].([]object)[1]["balancerTag"] != extra {
+				t.Fatal("domain-only route lost its group")
+			}
+			delete(p.timings, 2)
+			delete(p.timings, 3)
+			if _, err = build(); err != ErrAccess {
+				t.Fatal("ignored unreachable required group")
+			}
+		})
+	}
+}
+
 func TestDirectPriority(t *testing.T) {
 	p := nativePlan{rules: []object{
 		{"type": "field", "outboundTag": "deny", "network": "udp", "port": "443"},

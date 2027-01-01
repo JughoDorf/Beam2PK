@@ -26,6 +26,13 @@ import (
 
 var errIdentityFile = errors.New("Не удалось открыть ключ и настройки HTTPS. Проверьте адрес домашней сети и файл доступа.")
 var ErrEarlyClock = errors.New("Системное время раньше начала действия сертификата HTTPS.")
+
+// Carry only the public validity boundary, never the key or credentials.
+type earlyClockError struct{ notBefore time.Time }
+
+func (e *earlyClockError) Error() string { return ErrEarlyClock.Error() }
+func (e *earlyClockError) Unwrap() error { return ErrEarlyClock }
+
 var errPassword = errors.New("Используйте пароль от 6 до 128 символов без пробелов по краям.")
 
 const homeFile = "home-https.json"
@@ -137,7 +144,7 @@ func readIdentity(dir string, addr netip.Addr) (identity, tls.Certificate, error
 		return id, pair, errIdentityFile
 	}
 	if time.Now().Before(leaf.NotBefore) {
-		return id, pair, ErrEarlyClock
+		return id, pair, &earlyClockError{notBefore: leaf.NotBefore}
 	}
 	pair = tls.Certificate{Certificate: [][]byte{id.Certificate}, PrivateKey: key, Leaf: leaf}
 	return id, pair, nil

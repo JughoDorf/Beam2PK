@@ -1,15 +1,10 @@
 package subs
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/netip"
-	"net/url"
 	"strings"
-	"time"
 )
 
 // NativeExit links a single original outbound to a normalized node already
@@ -18,6 +13,54 @@ type NativeExit struct {
 	Node    Node
 	Tag     string
 	Options map[string]any
+}
+
+// JSON maps keep only the last occurrence of a key. For the one legacy
+// flag we accept, require exactly one explicit false, even with escaped
+// key names. Never forward a verification override to the core.
+type disabledTLSOverride bool
+
+func (seen *disabledTLSOverride) UnmarshalJSON(raw []byte) error {
+	if *seen || string(raw) != "false" {
+		return ErrFormat
+	}
+	*seen = true
+	return nil
+}
+
+func stripTLSOverride(raw []byte, tls map[string]any) error {
+	if _, present := tls["allowInsecure"]; !present {
+		return nil
+	}
+	var check struct {
+		StreamSettings struct {
+			TLSSettings struct {
+				AllowInsecure disabledTLSOverride
+			}
+		}
+	}
+	if json.Unmarshal(raw, &check) != nil || !check.StreamSettings.TLSSettings.AllowInsecure {
+		return ErrFormat
+	}
+	delete(tls, "allowInsecure")
+	return nil
+}
+
+// Some exporters serialize unused optional sections as null. Only omit
+// known inactive sections. Unknown names still go through the allowlist.
+func omitInactive(st map[string]any, n *Node) {
+	omit := func(section string, active bool) {
+		if !active && st[section] == nil {
+			delete(st, section)
+		}
+	}
+	omit("tlsSettings", n.TLS && n.Reality == nil)
+	omit("realitySettings", n.Reality != nil)
+	omit("tcpSettings", n.Network == "tcp")
+	omit("rawSettings", n.Network == "tcp")
+	omit("wsSettings", n.Network == "ws")
+	omit("grpcSettings", n.Network == "grpc")
+	omit("sockopt", false) // Non-null socket overrides are always forbidden.
 }
 
 func (p Profile) NativeExits(nodes []Node) ([]NativeExit, error) {
@@ -42,19 +85,29 @@ func (p Profile) NativeExits(nodes []Node) ([]NativeExit, error) {
 		if o.Protocol != "vless" {
 			continue
 		}
-		group := o.expand()
-		if len(group) != 1 {
+		group, err := o.expand(nil, 1000)
+		if err != nil || len(group) == 0 {
 			return nil, ErrFormat
 		}
-		n := group[0]
-		if !n.normalize() {
+		// Match multi-user/vnext settings to the same canonical identities
+		// as the importer. Config reconstructs only the selected account.
+		var n Node
+		for _, candidate := range group {
+			if !candidate.normalize() {
+				continue
+			}
+			raw, _ := json.Marshal(candidate)
+			key := sha256.Sum256(raw)
+			candidate.Name = fmt.Sprintf("vless-%x", key[:8])
+			if !known[candidate.Name] || len(group) > 1 && p.Pinned == "" {
+				return nil, ErrFormat
+			}
+			if n.Name == "" || candidate.Name == p.Pinned {
+				n = candidate
+			}
+		}
+		if n.Name == "" {
 			continue
-		}
-		raw, _ := json.Marshal(n)
-		key := sha256.Sum256(raw)
-		n.Name = fmt.Sprintf("vless-%x", key[:8])
-		if !known[n.Name] {
-			return nil, ErrFormat
 		}
 		tag, _ := x["tag"].(string)
 		if !allowed(x, "protocol tag settings streamSettings mux") {
@@ -64,6 +117,7 @@ func (p Profile) NativeExits(nodes []Node) ([]NativeExit, error) {
 			return nil, ErrFormat
 		}
 		st, _ := x["streamSettings"].(map[string]any)
+		omitInactive(st, &n)
 		if !allowed(st, "network security tcpSettings rawSettings tlsSettings realitySettings wsSettings grpcSettings") {
 			return nil, ErrFormat
 		}
@@ -75,6 +129,9 @@ func (p Profile) NativeExits(nodes []Node) ([]NativeExit, error) {
 		} {
 			if v, ok := st[section]; ok {
 				sub, ok := v.(map[string]any)
+				if section == "tlsSettings" && stripTLSOverride(b, sub) != nil {
+					return nil, ErrFormat
+				}
 				if !ok || !allowed(sub, fields) {
 					return nil, ErrFormat
 				}
@@ -99,7 +156,9 @@ func (p Profile) NativeExits(nodes []Node) ([]NativeExit, error) {
 				}
 			}
 		}
-		if mux, ok := x["mux"]; ok {
+		if mux := x["mux"]; mux == nil {
+			delete(x, "mux")
+		} else {
 			m, ok := mux.(map[string]any)
 			if !ok || !allowed(m, "enabled concurrency xudpConcurrency xudpProxyUDP443") {
 				return nil, ErrFormat
@@ -146,6 +205,9 @@ func (v NativeExit) Config(pin Node, tag string) map[string]any {
 				st[key] = opts
 			}
 			opts["serverName"] = pin.SNI
+			if pin.Fingerprint != "" {
+				opts["fingerprint"] = pin.Fingerprint
+			}
 		}
 		if pin.WS != nil && pin.WS.Headers["Host"] != "" {
 			ws, _ := st["wsSettings"].(map[string]any)
@@ -157,63 +219,4 @@ func (v NativeExit) Config(pin Node, tag string) map[string]any {
 		}
 	}
 	return x
-}
-
-// Provider DNS is used only in the explicitly chosen provider policy.
-// Restrict resolvers to public literal IPs or HTTPS with pinned public hosts.
-func NativeDNS(ctx context.Context, raw []byte) (map[string]any, error) {
-	var cfg struct {
-		DNS struct {
-			Servers       []json.RawMessage
-			QueryStrategy string
-		}
-	}
-	if json.Unmarshal(raw, &cfg) != nil || len(cfg.DNS.Servers) > 8 {
-		return nil, ErrFormat
-	}
-	if len(cfg.DNS.Servers) == 0 {
-		return nil, nil
-	}
-	// Bound the entire DoH bootstrap, including repeated domain policies.
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	hosts := map[string][]string{}
-	var servers []any
-	for _, b := range cfg.DNS.Servers {
-		var item struct {
-			Address string
-			Domains []string
-		}
-		if json.Unmarshal(b, &item.Address) != nil && json.Unmarshal(b, &item) != nil {
-			return nil, ErrFormat
-		}
-		addr := item.Address
-		if ip, e := netip.ParseAddr(addr); e == nil {
-			if !public(ip) {
-				return nil, ErrAddress
-			}
-		} else {
-			u, e := url.Parse(addr)
-			if e != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || !validHost(u.Hostname()) || u.Port() != "" && u.Port() != "443" {
-				return nil, ErrAddress
-			}
-			if _, e := netip.ParseAddr(u.Hostname()); e != nil && len(hosts[u.Hostname()]) == 0 {
-				ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
-				if e != nil || len(ips) == 0 {
-					return nil, ErrAddress
-				}
-				for _, ip := range ips {
-					if !public(ip) {
-						return nil, ErrAddress
-					}
-					hosts[u.Hostname()] = append(hosts[u.Hostname()], ip.String())
-				}
-			}
-		}
-		if len(item.Domains) > 256 {
-			return nil, ErrFormat
-		}
-		servers = append(servers, map[string]any{"address": addr, "domains": item.Domains})
-	}
-	return map[string]any{"servers": servers, "queryStrategy": cfg.DNS.QueryStrategy, "hosts": hosts}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -24,6 +25,11 @@ func TestRules(t *testing.T) {
 	if Configure(cfg, "") != ErrRules {
 		t.Fatal("missing probe target")
 	}
+	if !slices.Contains(rules, "DOMAIN-SUFFIX,steamcontent.com,DIRECT") ||
+		!slices.Contains(rules, "DOMAIN,steamcdn-a.akamaihd.net,DIRECT") ||
+		slices.Contains(rules, "DOMAIN-SUFFIX,akamaihd.net,DIRECT") {
+		t.Fatal("Steam bypass must not include unrelated CDN names")
+	}
 }
 func TestRejectInvalidFiles(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
@@ -38,5 +44,37 @@ func TestRejectInvalidFiles(t *testing.T) {
 	}
 	if files, err := os.ReadDir(dst); err != nil || len(files) != 0 {
 		t.Fatal("unchecked file staged")
+	}
+}
+
+func TestRegionalDomainEncoding(t *testing.T) {
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(ruSites, "\r\n", "\n")), "\n")
+	want := []string{"domain:ru", "domain:xn--p1ai", "domain:su"}
+	for _, line := range lines {
+		if name, ok := strings.CutPrefix(line, "+."); ok {
+			want = append(want, "domain:"+name)
+		} else {
+			want = append(want, "full:"+line)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		got, err := RegionalDomains()
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatal("embedded domain list changed", err)
+		}
+		// Appending custom routes and changing the result of one launch
+		// must not affect any subsequent session.
+		got = append(got, SteamDomains()...)
+		got[3] = "domain:local.example"
+	}
+}
+
+func BenchmarkRegionalDomains(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		domains, err := RegionalDomains()
+		if err != nil || len(domains) == 0 {
+			b.Fatal(err)
+		}
+		_ = append(domains, SteamDomains()...)
 	}
 }

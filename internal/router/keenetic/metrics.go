@@ -15,6 +15,54 @@ type Snapshot struct {
 	Source   string
 	Down, Up int64
 }
+
+// WAN accounting uses only two in-memory baselines. No cron entry, writes
+// or interpolation across midnight. The caller serializes explicit reads.
+type Usage struct {
+	iface string
+	last  counts
+	day   counts
+	month counts
+}
+
+type Volume struct {
+	Since int64  `json:"since"`
+	Bytes uint64 `json:"bytes"`
+}
+
+func (u *Usage) Read() (day, month *Volume) {
+	raw, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return nil, nil
+	}
+	iface := wanName(string(raw))
+	if iface == "" {
+		return nil, nil
+	}
+	dev, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return nil, nil
+	}
+	cur := parseCounts("", string(dev), iface)
+	if !cur.link {
+		return nil, nil
+	}
+	cur.at = time.Now()
+	if u.iface != iface || cur.rx < u.last.rx || cur.tx < u.last.tx || cur.at.Unix() < u.last.at.Unix() {
+		u.iface, u.day, u.month = iface, cur, cur
+	}
+	u.last = cur
+	forPeriod := func(base *counts, daily bool) *Volume {
+		if base.at.Year() != cur.at.Year() || base.at.Month() != cur.at.Month() || daily && base.at.Day() != cur.at.Day() {
+			*base = cur
+		}
+		if cur.at.Unix() <= base.at.Unix() {
+			return nil
+		}
+		return &Volume{Since: base.at.Unix(), Bytes: (cur.rx - base.rx) + (cur.tx - base.tx)}
+	}
+	return forPeriod(&u.day, true), forPeriod(&u.month, false)
+}
 type counts struct {
 	at                  time.Time
 	total, idle, rx, tx uint64
@@ -24,9 +72,17 @@ type counts struct {
 func wanName(raw string) string {
 	name := ""
 	best := int64(1 << 32)
-	for _, line := range strings.Split(raw, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" || f[0] == "lo" || strings.HasPrefix(f[0], "br") || f[0] == probe.TUNName {
+	for line := range strings.Lines(raw) {
+		var f [8]string
+		n := 0
+		for field := range strings.FieldsSeq(line) {
+			f[n] = field
+			n++
+			if n == len(f) {
+				break
+			}
+		}
+		if n < len(f) || f[1] != "00000000" || f[7] != "00000000" || f[0] == "lo" || strings.HasPrefix(f[0], "br") || f[0] == probe.TUNName {
 			continue
 		}
 		cost, e := strconv.ParseInt(f[6], 10, 64)
@@ -53,7 +109,7 @@ func parseCounts(stat, dev, iface string) counts {
 			}
 		}
 	}
-	for _, line := range strings.Split(dev, "\n") {
+	for line := range strings.Lines(dev) {
 		name, data, ok := strings.Cut(line, ":")
 		if !ok || iface == "" || strings.TrimSpace(name) != iface {
 			continue

@@ -13,6 +13,11 @@ func TestWireGuardClientIssue(t *testing.T) {
 	var public string
 	server := [32]byte{9}
 	s := &Sharing{dir: t.TempDir(), server: base64.StdEncoding.EncodeToString(server[:])}
+	s.binding = filepath.Join(s.dir, "binding")
+	s.discover = func() (shareUplink, error) { return shareUplink{name: "eth2.2"}, nil }
+	if s.rememberWAN("eth2.2") != nil {
+		t.Fatal("binding")
+	}
 	var fail bool
 	s.linkUp = func() bool { return true }
 	s.command = func(line string) (string, error) {
@@ -28,7 +33,12 @@ func TestWireGuardClientIssue(t *testing.T) {
 			return public + "\t" + shareCIDR, nil
 		}
 		if strings.HasPrefix(line, "iptables ") && strings.Contains(line, " -C ") {
-			return "", nil
+			for _, op := range sharePolicy("eth2.2", false) {
+				if strings.Replace(op.undo, " -D ", " -C ", 1) == line {
+					return "", nil
+				}
+			}
+			return "", errNoShareRule
 		}
 		if strings.HasPrefix(line, "wg set b2wg0 peer ") {
 			fields := strings.Fields(line)
@@ -136,7 +146,7 @@ func TestShareTUNScope(t *testing.T) {
 }
 func TestShareIsolation(t *testing.T) {
 	var in, forward, wan, nat bool
-	for _, op := range shareRules() {
+	for _, op := range sharePolicy("ppp0", false) {
 		if strings.Contains(op.add, "bmwg0") || strings.Contains(op.add, "br0") {
 			t.Fatal("other interface")
 		}

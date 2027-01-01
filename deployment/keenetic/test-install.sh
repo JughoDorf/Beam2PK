@@ -13,6 +13,15 @@ source <(sed -n '/^architecture(){/,/^}/p' install.sh)
 [[ "$(architecture mips 1)" == mipsle ]]
 [[ "$(architecture mips 2)" == mips ]]
 if architecture mips 0 || architecture x86_64 1; then exit 1; fi
+[[ "$(architecture armv8l 1)" == arm ]]
+[[ "$(architecture mips64el 1)" == mipsle ]]
+source <(sed -n '/^memory_snapshot(){/,/^}/p; /^report_memory(){/,/^}/p' install.sh)
+[[ "$(memory_snapshot - <<< $'MemTotal: 131072 kB\nMemAvailable: 49152 kB\nMemFree: 1024 kB')" == "128 48 measured" ]]
+[[ "$(memory_snapshot - <<< $'MemTotal: 131072 kB\nMemFree: 8192 kB\nCached: 98304 kB\nShmem: 16384 kB')" == "128 48 estimate" ]]
+[[ "$(memory_snapshot - <<< $'MemFree: 4096 kB\nCached: 65536 kB')" == "? 4 estimate" ]]
+[[ "$(memory_snapshot - <<< $'MemFree: -1 kB\nMemAvailable: bad kB')" == "? ? unknown" ]]
+[[ "$(report_memory 128 47 estimate)" == *"Мало памяти"* ]]
+[[ "$(report_memory 128 48 measured)" != *"Мало памяти"* ]]
 
 box=$(mktemp -d /tmp/beam2pk-fixture.XXXXXXXX)
 cleanup(){
@@ -45,7 +54,11 @@ ip(){ echo "1: br0 inet 192.168.9.1/24"; }
 netstat(){ [ ! -f "$TEST_DIR/started" ] || echo "tcp 0 0 192.168.9.1:${LAN_PORT:-8088} 0.0.0.0:* LISTEN"; }
 curl(){
  local url=${!#} path
- if [ "$url" = http://127.0.0.1:8088/api/state ]; then [ ! -f "$TEST_DIR/fail" ]; return; fi
+ if [ "$url" = http://127.0.0.1:8088/api/state ]; then
+  [ ! -f "$TEST_DIR/fail" ] || return 1
+  printf '%s' "${TEST_HTTP:-200}"
+  return
+ fi
  while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done
  [ "$#" = 3 ] || return 1
  path=$2
@@ -68,8 +81,12 @@ EOF
 for file in install.sh internal/update/replace.sh; do
  dst="$box/$(basename "$file")"
  cat "$box/tools" > "$dst"
- sed -e "s|/opt|$box/opt|g" -e 's/\[ -t 0 \]/true/g' -e 's|/sys/class/net/b2pktun0|/nonexistent-b2pk-fixture|g' "$file" >> "$dst"
+ sed -e "s|/opt|$box/opt|g" -e 's/\[ -t 0 \]/true/g' \
+     -e "s|/tmp/\.beam2pk-maintenance|$box/.beam2pk-maintenance|g" \
+     -e 's|/sys/class/net/b2pktun0|/nonexistent-b2pk-fixture|g' \
+     -e 's|/sys/class/net/b2wg0|/nonexistent-wg-fixture|g' "$file" >> "$dst"
  grep -Fq "base=$box/opt/etc/beam2pk/lab" "$dst"
+ grep -Fxq "maintenance=$box/.beam2pk-maintenance" "$dst"
 done
 cd "$box"
 export TEST_DIR="$box" BUNDLE_DIR="$box/bundle"
@@ -85,7 +102,13 @@ cat >pkg/S99beam2pk <<EOF
 base=$box/opt/etc/beam2pk/lab
 case "\$1" in
  start|restart) echo start >>"$box/starts"; touch "$box/started";;
- stop) rm -f "$box/started";;
+ stop)
+  rm -f "$box/started"
+  if [ -f "$box/change-on-stop" ]; then
+   rm "$box/change-on-stop"
+   echo user-edit >"\$base/data/network-mihomo.json"
+  fi
+  if [ -f "$box/fail-stop" ]; then rm "$box/fail-stop"; exit 1; fi ;;
  status) test -f "$box/started";;
 esac
 EOF
@@ -113,6 +136,9 @@ test ! -e "$base/update.conf"
 grep -q initial "$base/beam2pk"
 port_file=$base/data/home-port
 cmp <(sed -n '/^read_home_port(){/,/^}/p' install.sh) <(sed -n '/^read_home_port(){/,/^}/p' replace.sh)
+for fn in same_file same_snapshot begin_change end_change; do
+ cmp <(sed -n "/^${fn}(){/,/^}/p" install.sh) <(sed -n "/^${fn}(){/,/^}/p" replace.sh)
+done
 source <(sed -n '/^read_home_port(){/,/^}/p' install.sh)
 read_home_port
 [[ "$home_port" = 8088 ]]
@@ -138,16 +164,109 @@ bash install.sh --check | grep -Fx 'Панель https://192.168.9.1:8443/'
 pack next
 if SHA256=invalid CLOCK=20261223-0002 bash install.sh; then exit 1; fi
 grep -q initial "$base/beam2pk"
+# Simulate a launch that was still waiting for the subscription response
+# when maintenance started. The live guard must run before service stop.
+cat >pkg/beam2pk <<'EOF'
+#!/bin/sh
+if [ "$1" = --check-live-idle ]; then
+ test -d "$TEST_DIR/.beam2pk-maintenance" && test -f "$TEST_DIR/started" && touch "$TEST_DIR/observed-guard"
+ exit 1
+fi
+exit 0
+EOF
+tar -czf "bundle/$archive" -C pkg beam2pk setup-home.sh S99beam2pk start-lab.sh start-local.sh beam2pk-share.sh rules
+(cd bundle && sha256sum "$archive" >checksums.txt)
+starts_before=$(wc -l < starts)
+if BEAM2PK_REQUIRE_IDLE=1 CLOCK=20261222-2345 bash install.sh; then exit 1; fi
+test -f observed-guard && test -f started
+test ! -e .beam2pk-maintenance
+test "$starts_before" = "$(wc -l < starts)"
+grep -q initial "$base/beam2pk"
+pack next
 touch fail
 if CLOCK=20261223-0003 bash install.sh; then exit 1; fi
 rm -f fail
 grep -q initial "$base/beam2pk"
 test -f started
-BUNDLE_DIR='' REPO=fixture/Beam2PK CLOCK=20261223-0004 bash install.sh | grep -Fx 'Панель доступна https://192.168.9.1:8443/'
+BEAM2PK_REQUIRE_IDLE=1 BUNDLE_DIR='' REPO=fixture/Beam2PK CLOCK=20261223-0004 bash install.sh | grep -Fx 'Панель доступна https://192.168.9.1:8443/'
 grep -q next "$base/beam2pk"
 grep -q fixture "$base/data/home-https.json"
 printf '8443\n' >"$port_file"
 pack web
+# The helper must reject a marker appearing after backup, an absent
+# generation file, an already-held gate and drift during service stop.
+mkdir -p "$base/data/provider"
+echo synthetic >"$base/data/provider/sub_main.yaml"
+echo original >"$base/data/network-mihomo.json"
+geodir="$base/data/xray-geo/fixture"
+mkdir -p "$geodir"
+echo synthetic >"$base/data/share-server.key"
+for f in sha256 geoip.dat geosite.dat; do echo synthetic >"$geodir/$f"; done
+touch "$base/data/share-smart"
+for n in 40 41 42 43 44 45 46 50 51 52 53 63; do
+ export CLOCK="20261223-00$n"
+ backup=$(bash replace.sh backup)
+ cp pkg/beam2pk "$base/.upgrade-fixture"
+ chmod 700 "$base/.upgrade-fixture"
+ digest=$(sha256sum pkg/beam2pk | awk '{print $1}')
+ starts_before=$(wc -l < starts)
+ case "$n" in
+  40) echo waiting >"$base/data/vpn-resume.json" ;;
+  41) rm "$base/data/provider/sub_main.yaml" ;;
+  42) mkdir .beam2pk-maintenance ;;
+  43) touch change-on-stop ;;
+  44) touch fail-stop ;;
+  45) echo modified >>"$base/.upgrade-fixture" ;;
+  46) ln -s missing "$base/data/vpn-resume.json" ;;
+  50) echo changed >"$base/data/share-server.key" ;;
+  51) echo changed >"$geodir/sha256" ;;
+  52) rm "$geodir/geoip.dat" ;;
+  53) rm "$backup/etc/beam2pk/lab/data/xray-geo/fixture/geosite.dat" ;;
+  63) rm "$base/data/share-smart" ;;
+ esac
+ if bash replace.sh apply .upgrade-fixture "$backup" "$digest"; then exit 1; fi
+ test -f started
+ grep -q next "$base/beam2pk"
+ test ! -e "$base/.upgrade-fixture"
+ test ! -e "$base/.upgrade-fixture.previous"
+ grep -qx synthetic "$backup/etc/beam2pk/lab/data/provider/sub_main.yaml"
+ grep -qx original "$backup/etc/beam2pk/lab/data/network-mihomo.json"
+ if [[ "$n" != 43 && "$n" != 44 ]]; then
+  test "$starts_before" = "$(wc -l < starts)"
+ else
+  test "$(wc -l < starts)" -eq "$((starts_before+1))"
+ fi
+ case "$n" in
+  40) grep -qx waiting "$base/data/vpn-resume.json"; rm "$base/data/vpn-resume.json" ;;
+  41) test ! -e "$base/data/provider/sub_main.yaml"; echo synthetic >"$base/data/provider/sub_main.yaml" ;;
+  42) test -d .beam2pk-maintenance; rmdir .beam2pk-maintenance ;;
+  43) grep -qx user-edit "$base/data/network-mihomo.json"; echo original >"$base/data/network-mihomo.json" ;;
+  46) test -L "$base/data/vpn-resume.json"; rm "$base/data/vpn-resume.json" ;;
+  50) grep -qx changed "$base/data/share-server.key"; echo synthetic >"$base/data/share-server.key" ;;
+  51) echo synthetic >"$geodir/sha256" ;;
+  52) echo synthetic >"$geodir/geoip.dat" ;;
+  63) test -f "$backup/etc/beam2pk/lab/data/share-smart"; test ! -e "$base/data/share-smart"; touch "$base/data/share-smart" ;;
+ esac
+ test ! -e .beam2pk-maintenance
+done
+for n in 47 48 49; do
+ export CLOCK="20261223-00$n"
+ case "$n" in
+  47) touch change-on-stop ;;
+  48) touch fail-stop ;;
+  49) export TEST_HTTP=302 ;;
+ esac
+ if bash install.sh; then exit 1; fi
+ unset TEST_HTTP
+ test -f started
+ test ! -e .beam2pk-maintenance
+ grep -q next "$base/beam2pk"
+ grep -qx original "$box/opt/root/backup-beam2pk-$CLOCK/etc/beam2pk/lab/data/network-mihomo.json"
+ if [[ "$n" = 47 ]]; then
+  grep -qx user-edit "$base/data/network-mihomo.json"
+  echo original >"$base/data/network-mihomo.json"
+ fi
+done
 for n in 5 6; do
  export CLOCK="20261223-000$n"
  backup=$(bash replace.sh backup)
@@ -163,6 +282,7 @@ for n in 5 6; do
   grep -q web "$base/beam2pk"
  fi
  test -f started
+ test ! -e .beam2pk-maintenance
  cmp "$port_file" "$backup/etc/beam2pk/lab/data/home-port"
 done
 CLOCK=20261223-0007 bash install.sh --uninstall
@@ -261,8 +381,12 @@ echo "Quick installer, integrity, disk space and engine rollback OK"
 printf '8443\n' >"$base/data/home-port"
 export LAN_PORT=8443
 mkdir -p "$base/data/nested"
-for f in subs.json settings.json peers.json share-wan nested/profile update.conf; do echo fixture >"$base/data/$f"; done
+for f in subs.json settings.json peers.json share-wan nested/profile nested/sub_main.yaml update.conf \
+         network.json network-mihomo.json network.json.previous network-mihomo.json.previous state.json device-id; do
+ printf 'fixture-%s\n' "$f" >"$base/data/$f"
+done
 echo trust >"$base/update.conf"
+touch "$base/data/share-smart"
 cp -a "$base/data" expected-data
 saved_state(){
  diff -r expected-data "$base/data"
@@ -270,7 +394,7 @@ saved_state(){
  grep -q custom "$base/b2core"
  grep -qx geo "$base/geoip.dat"
 }
-sed -i '/^ --help)/c\ --help) echo "  -latest-release string"; exit 0 ;;\n --latest-release=v0.20.3) cat "$TEST_DIR/latest";;' pkg/beam2pk
+sed -i '/^ --help)/c\ --help) echo "  -latest-release string"; echo "  -check-update-state"; exit 0 ;;\n --check-update-state) test ! -f "$TEST_DIR/unsafe-lease"; exit $? ;;\n --latest-release=v0.20.3) cat "$TEST_DIR/latest";;' pkg/beam2pk
 make_stable(){
  tar -czf "bundle/$archive" -C pkg beam2pk setup-home.sh S99beam2pk start-lab.sh start-local.sh beam2pk-share.sh rules
  printf 'fixture/Beam2PK %s %s %s\n' "$1" "$(sha256sum "bundle/$archive"|cut -d' ' -f1)" "$(sha256sum pkg/beam2pk|cut -d' ' -f1)" >latest
@@ -279,6 +403,47 @@ make_stable v0.20.3
 cp "bundle/$archive" bootstrap.tar.gz
 cp install.sh bundle/
 bash pin-installer.sh bundle fixture/Beam2PK v0.20.3
+# A durable wait may have neither a process nor an active gate. It owns
+# the current installation until the operator explicitly cancels it.
+n=$(wc -l < starts)
+echo waiting >"$base/data/vpn-resume.json"
+if quick 0024 || CLOCK=20261223-0025 bash replace.sh backup || CLOCK=20261223-0026 bash install.sh --uninstall; then exit 1; fi
+for stamp in 0024 0025 0026; do test ! -e "opt/root/backup-beam2pk-20261223-$stamp"; done
+test "$n" = "$(wc -l < starts)"
+grep -qx waiting "$base/data/vpn-resume.json"
+grep -q old-panel "$base/beam2pk"
+rm "$base/data/vpn-resume.json"
+saved_state
+mkdir .beam2pk-maintenance
+if quick 0027 || CLOCK=20261223-0028 bash replace.sh backup; then exit 1; fi
+test -d .beam2pk-maintenance
+rmdir .beam2pk-maintenance
+saved_state
+cp "$base/beam2pk" legacy
+if CLOCK=20261223-0057 bash install.sh --uninstall; then exit 1; fi
+test ! -e opt/root/backup-beam2pk-20261223-0057
+cat >"$base/beam2pk" <<'EOF'
+#!/bin/sh
+case "$1" in
+ --help) echo "  -latest-release string"; echo "  -check-update-state"; exit 0 ;;
+ --check-update-state) test ! -f "$TEST_DIR/unsafe-lease"; exit $? ;;
+ --latest-release=*) echo "2026/12/31 11:10:09 $FIXTURE_VERIFY_ERROR" >&2; exit 1 ;;
+esac
+exit 1
+EOF
+touch unsafe-lease
+if CLOCK=20261223-0056 bash install.sh --uninstall; then exit 1; fi
+test ! -e opt/root/backup-beam2pk-20261223-0056
+test -f started
+rm unsafe-lease
+for failure in 'Ошибка сети.' 'Подпись, версия или контрольная сумма релиза не прошли проверку.'; do
+ if FIXTURE_VERIFY_ERROR="$failure" quick 0054; then exit 1; fi
+ test ! -e opt/root/backup-beam2pk-20261223-0054
+done
+FIXTURE_VERIFY_ERROR='Подписанные обновления не настроены для этой установки.' quick 0055
+cmp "$base/beam2pk" pkg/beam2pk
+saved_state
+cp legacy "$base/beam2pk"
 quick 0030
 cmp "$base/beam2pk" pkg/beam2pk
 saved_state

@@ -22,6 +22,7 @@ import (
 
 const endpoint = "https://www.gstatic.com/generate_204"
 const secondEndpoint = "https://cp.cloudflare.com/generate_204"
+const httpsAttemptLimit = 5500 * time.Millisecond
 const workers = 4
 const batchSize = 32
 const (
@@ -78,6 +79,7 @@ type Runner struct {
 	Routing                       RouteOptions
 	ExcludeExit                   string
 	phoneTUN                      bool
+	scopedTProxy                  bool
 	LocalOnly                     bool
 	concurrency                   int
 	nativeCache                   map[nativeKey]Result
@@ -86,6 +88,8 @@ type Runner struct {
 	Gateway                       bool
 	executable, target, alternate string
 	tlsConfig                     *tls.Config
+	healthProxy                   *url.URL
+	healthClient                  *http.Client
 	pin                           func(context.Context, subs.Node) (subs.Node, error)
 }
 
@@ -108,9 +112,15 @@ func GatewayRunner() Runner {
 	return r
 }
 
-func parallel(ctx context.Context, size int, fn func(int)) {
-	parallelLimit(ctx, size, workers, fn)
+// WithEndpointDNS is for the single verified, pinned home exit only.
+// sessionRunner discards this binding after launch.
+func (r Runner) WithEndpointDNS(dns *subs.EndpointDNS) Runner {
+	if dns != nil && r.Gateway && !r.LocalOnly {
+		r.pin = dns.Pin
+	}
+	return r
 }
+
 func parallelLimit(ctx context.Context, size, limit int, fn func(int)) {
 	if limit < 1 {
 		limit = workers
@@ -146,7 +156,8 @@ func parallelLimit(ctx context.Context, size, limit int, fn func(int)) {
 
 func (r Runner) Installed() bool {
 	f, e := os.Stat(r.executable)
-	return e == nil && f.Mode().IsRegular() && f.Size() > 0
+	return e == nil && f.Mode().IsRegular() && f.Size() > 0 &&
+		(runtime.GOOS != "linux" || !r.Gateway || f.Mode().Perm()&0111 != 0)
 }
 func (r Runner) Measure(ctx context.Context, input []subs.Node) ([]Result, error) {
 	if !r.Installed() {
@@ -156,7 +167,7 @@ func (r Runner) Measure(ctx context.Context, input []subs.Node) ([]Result, error
 	defer cancel()
 	width := batchSize
 	if r.Gateway {
-		plan := Resources()
+		plan := LaunchLimits()
 		if plan.Low {
 			return nil, ErrMemory
 		}
@@ -318,7 +329,7 @@ func (r Runner) batch(ctx context.Context, nodes []subs.Node, slots []int, out [
 		return ErrCore
 	}
 	report := &issues{codes: make([]string, len(nodes))}
-	p, err := r.launch(ctx, data, 0, report)
+	p, err := r.launch(ctx, ctx, data, 0, report)
 	if err != nil {
 		return err
 	}
@@ -382,14 +393,25 @@ func (r Runner) requestWithBudget(ctx context.Context, proxy *url.URL, firstLimi
 		defer cancel()
 	}
 	first := r.once(firstCtx, proxy)
-	retry := first.Problem == Unexpected || (r.Gateway && (first.Problem == Failed || first.Problem == Timeout))
-	if !backup || ctx.Err() != nil || !retry {
+	if !backup || ctx.Err() != nil || !r.retryTarget(first) {
 		return first
 	}
 	r.target = r.alternate
-	other := r.once(ctx, proxy)
+	return targetResult(first, r.once(ctx, proxy))
+}
+
+func (r Runner) retryTarget(first Result) bool {
+	return first.Problem == Unexpected || r.Gateway && (first.Problem == Failed || first.Problem == Timeout)
+}
+
+func targetResult(first, other Result) Result {
 	if other.Accessible() {
 		other.Backup = true
+		return other
+	}
+	// A fast transport error followed by a TLS/HTTP rejection is not a
+	// cold listener. Keep the explicit failure visible to launch checks.
+	if other.Problem == "targetcert" || first.Problem == Failed && other.Problem == Unexpected {
 		return other
 	}
 	return first
@@ -404,10 +426,29 @@ func (r Result) ApproxMS() int {
 	return max(1, (r.MS*10+16)/33)
 }
 
+func (r Runner) probeClient(proxy *url.URL) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxy), TLSClientConfig: r.tlsConfig,
+			DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
+			ReadBufferSize: 1024, WriteBufferSize: 512,
+		},
+		Timeout:       httpsAttemptLimit,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func (r Runner) once(ctx context.Context, proxy *url.URL) Result {
-	t := &http.Transport{Proxy: http.ProxyURL(proxy), TLSClientConfig: r.tlsConfig, DisableKeepAlives: true, MaxResponseHeaderBytes: 16384}
-	defer t.CloseIdleConnections()
-	c := http.Client{Transport: t, Timeout: 5500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if proxy == nil || proxy.Host == "" {
+		return Result{Problem: Invalid}
+	}
+	// Reuse transport configuration only for this exact session endpoint.
+	// No sockets or verdicts are reused. Batch lanes have distinct proxies.
+	c := r.healthClient
+	if c == nil || proxy != r.healthProxy {
+		c = r.probeClient(proxy)
+		defer c.CloseIdleConnections()
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", r.target, nil)
 	if err != nil || req.URL.Scheme != "https" {
 		return Result{Problem: Invalid}

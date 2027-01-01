@@ -2,8 +2,8 @@ package web
 
 import (
 	"context"
+	"errors"
 	"testing"
-	"time"
 
 	"beam2pk/internal/probe"
 	"beam2pk/internal/router/mock"
@@ -28,95 +28,89 @@ func autoFixture(t *testing.T) *app {
 }
 func ok204(ms int) probe.Result { return probe.Result{MS: ms, HTTPStatus: 204} }
 
-func TestAutoSelectAndRecheck(t *testing.T) {
-	a := autoFixture(t)
-	s := a.lib.Current()
-	ctx := context.Background()
-	rounds := 0
-	a.run = func(_ context.Context, ns []subs.Node) ([]probe.Result, error) {
-		rounds++
-		if rounds == 1 {
-			return []probe.Result{ok204(10), ok204(40)}, nil
+func TestStartupTimeoutDoesNotInvalidateProfile(t *testing.T) {
+	for _, failure := range []error{probe.ErrCoreSlow, probe.ErrCoreHandshake} {
+		a := autoFixture(t)
+		s := a.lib.Current()
+		id := s.Selected
+		a.run = func(context.Context, []subs.Node) ([]probe.Result, error) { return nil, failure }
+		if _, _, err := a.measure(t.Context(), s, id); err != failure {
+			t.Fatal("startup reason was hidden", err)
 		}
-		return []probe.Result{ok204(30), {Problem: probe.Timeout}}, nil
-	}
-	tries := 0
-	var handle *mock.Router
-	a.start = func(_ context.Context, n subs.Node, _ int, _ int64) (probe.Session, probe.Result, error) {
-		tries++
-		if tries == 1 {
-			if n.Host != "west.invalid" {
-				t.Fatal("not fastest")
-			}
-			return nil, probe.Result{Problem: "tcpTimeout"}, probe.ErrAccess
+		if s.Selected != id || len(a.live) != 0 || a.active() {
+			t.Fatal("startup failure changed profile state")
 		}
-		handle = &mock.Router{Running: true, Result: probe.Result{Problem: probe.Timeout}}
-		return handle, ok204(50), nil
-	}
-	if _, _, e := a.sessionAction(ctx, s, command{Action: "autoStart"}); e != nil {
-		t.Fatal(e)
-	}
-	if tries != 2 || !a.conn.automatic || s.Selected != s.Profiles[1].ID || a.live[s.Profiles[0].ID].Problem != "tcpTimeout" {
-		t.Fatal("wrong fallback")
-	}
-	if a.connectionState()["confirmed"] != true {
-		t.Fatal("fresh session")
-	}
-	a.conn.checked -= lifetime
-	if a.connectionState()["confirmed"] != false || !a.active() || a.state()["current"].(obj)["connected"] != false {
-		t.Fatal("stale")
-	}
-	old := handle
-	if _, _, e := a.sessionAction(ctx, s, command{Action: "recheck", ID: s.Selected}); e != nil {
-		t.Fatal(e)
-	}
-	if rounds != 2 || tries != 3 || old.Alive() || s.Selected != s.Profiles[0].ID || !a.active() || a.conn.checked < time.Now().Unix()-2 {
-		t.Fatal("failed reselection")
-	}
-	handle.Running = false
-	if a.connectionState()["confirmed"] != false || a.active() {
-		t.Fatal("dead core")
 	}
 }
 
-func TestAutoRejectFalsePositive(t *testing.T) {
+func TestRetiredAutoActionsNeverStart(t *testing.T) {
 	a := autoFixture(t)
 	s := a.lib.Current()
 	initial := s.Selected
 	a.run = func(context.Context, []subs.Node) ([]probe.Result, error) {
-		return []probe.Result{{MS: 1, HTTPStatus: 200}, {MS: 3}}, nil
+		t.Fatal("automatic scan")
+		return nil, nil
 	}
-	if _, _, e := a.sessionAction(context.Background(), s, command{Action: "autoStart"}); e != nil || a.active() || s.Selected != initial || a.conn.message == "" {
-		t.Fatal("unconfirmed accepted", e)
+	a.start = func(context.Context, subs.Node, int, int64) (probe.Session, probe.Result, error) {
+		t.Fatal("automatic start")
+		return nil, probe.Result{}, nil
+	}
+	for _, action := range []string{"autoStart", "diagnoseAuto"} {
+		if _, _, err := a.sessionAction(t.Context(), s, command{Action: action, ID: initial}); !errors.Is(err, errAction) || a.active() || s.Selected != initial {
+			t.Fatal("accepted retired action", action, err)
+		}
+	}
+}
+
+func TestManualSessionNeverReselects(t *testing.T) {
+	a := autoFixture(t)
+	s := a.lib.Current()
+	initial, other := s.Selected, s.Profiles[0].ID
+	a.live = map[string]sample{other: {Result: ok204(1)}}
+	handle := &mock.Router{Running: true, Result: probe.Result{Problem: probe.Timeout}}
+	tries := 0
+	a.start = func(_ context.Context, n subs.Node, _ int, _ int64) (probe.Session, probe.Result, error) {
+		tries++
+		if n.Host != "north.invalid" || n.Via != nil {
+			t.Fatal("changed the selected exit")
+		}
+		return handle, ok204(50), nil
+	}
+	if _, _, err := a.sessionAction(t.Context(), s, command{Action: "start", ID: initial}); err != nil || a.connectionState()["confirmed"] != true {
+		t.Fatal("manual launch", err)
+	}
+	a.conn.checked -= lifetime
+	if a.connectionState()["confirmed"] != false || !a.active() || a.state()["current"].(obj)["connected"] != false {
+		t.Fatal("stale confirmation")
+	}
+	if _, _, err := a.sessionAction(t.Context(), s, command{Action: "recheck", ID: initial}); err != nil ||
+		tries != 1 || handle.Alive() || a.active() || s.Selected != initial || a.live[initial].Problem != probe.Timeout {
+		t.Fatal("replaced a failed connection", err)
+	}
+}
+
+func TestManualRejectFalsePositiveAndRefusal(t *testing.T) {
+	a := autoFixture(t)
+	s := a.lib.Current()
+	initial := s.Selected
+	c := command{Action: "start", ID: initial}
+	tries := 0
+	a.start = func(context.Context, subs.Node, int, int64) (probe.Session, probe.Result, error) {
+		tries++
+		return &mock.Router{Running: true}, probe.Result{MS: 1, HTTPStatus: 200}, nil
+	}
+	if _, _, err := a.sessionAction(t.Context(), s, c); err != nil || a.active() || s.Selected != initial || a.conn.message == "" {
+		t.Fatal("unconfirmed accepted", err)
 	}
 	s.Kind = "url"
 	a.fetch = func(context.Context, subs.Source) (subs.Subscription, error) {
 		return subs.Subscription{}, subs.ErrDenied
 	}
-	if changed, _, e := a.sessionAction(context.Background(), s, command{Action: "autoStart"}); e != nil || !changed || !s.Revoked || len(a.live) > 0 {
-		t.Fatal("used refused subscription")
+	if changed, _, err := a.sessionAction(t.Context(), s, c); err != nil || !changed || !s.Revoked || len(a.live) > 0 || tries != 1 {
+		t.Fatal("used refused subscription", err)
 	}
 }
-func TestAutoPrefersNoRelay(t *testing.T) {
-	a := autoFixture(t)
-	s := a.lib.Current()
-	s.RelayID = s.Profiles[1].ID
-	a.run = func(_ context.Context, ns []subs.Node) ([]probe.Result, error) {
-		if len(ns) == 2 {
-			return []probe.Result{{Problem: probe.Timeout}, ok204(99)}, nil
-		}
-		return []probe.Result{{MS: 2, ViaRelay: true, HTTPStatus: 204}}, nil
-	}
-	a.start = func(_ context.Context, n subs.Node, _ int, _ int64) (probe.Session, probe.Result, error) {
-		if n.Host != "north.invalid" || n.Via != nil {
-			t.Fatal("unnecessary relay")
-		}
-		return &mock.Router{Running: true}, ok204(42), nil
-	}
-	if _, _, e := a.sessionAction(context.Background(), s, command{Action: "autoStart"}); e != nil || !a.active() || a.conn.viaRelay {
-		t.Fatal("incorrect route", e)
-	}
-}
+
 func TestManualRecheckDoesNotSwitch(t *testing.T) {
 	a := autoFixture(t)
 	s := a.lib.Current()

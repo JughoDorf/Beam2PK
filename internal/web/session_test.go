@@ -20,6 +20,7 @@ func TestConnectionActions(t *testing.T) {
 	}
 	var auth string
 	denied := false
+	expires := time.Now().Unix() + 300
 	input := func(_ context.Context, src subs.Source) (subs.Subscription, error) {
 		if src.HWID == "" || src.OS == "" || !strings.HasPrefix(src.Agent, "Beam2PK/") {
 			t.Fatal("missing explicit identity")
@@ -35,15 +36,13 @@ func TestConnectionActions(t *testing.T) {
 		v.Kind = "url"
 		v.Source = src
 		v.Title = "Local test"
-		v.Expires = time.Now().Unix() + 300
+		v.Expires = expires
 		return v, e
 	}
 	a.fetch = input
-	a.run = func(_ context.Context, n []subs.Node) ([]probe.Result, error) {
-		if len(n) != 2 {
-			t.Fatal("wrong number of members")
-		}
-		return []probe.Result{{HTTPStatus: 204, MS: 45}, {HTTPStatus: 204, MS: 24}}, nil
+	a.run = func(context.Context, []subs.Node) ([]probe.Result, error) {
+		t.Fatal("manual launch scanned the group")
+		return nil, nil
 	}
 	handle := &mock.Router{Result: probe.Result{HTTPStatus: 204, MS: 24}}
 	a.start = func(_ context.Context, n subs.Node, port int, expires int64) (probe.Session, probe.Result, error) {
@@ -79,9 +78,15 @@ func TestConnectionActions(t *testing.T) {
 	src := subs.Source{URL: "https://test.invalid/token"}
 	preview := call(command{Action: "preview", Device: true, Source: src}, 200)
 	call(command{Action: "commit", ID: preview["id"].(string)}, 200)
-	id := a.lib.Current().Selected
+	id := a.lib.Current().Profiles[0].ID
+	if a.lib.Current().Selected != "" {
+		t.Fatal("implicit selection on import")
+	}
+	call(command{Action: "select", ID: id}, 400)
+	call(command{Action: "select", ID: id, Member: 2}, 200)
 	start := command{Action: "start", ID: id}
-	if call(start, 200)["proxy"].(map[string]any)["running"] != true {
+	call(start, 400) // a persistent loopback session is not an HTTP action
+	if _, _, err := a.sessionAction(t.Context(), a.lib.Current(), start); err != nil || !a.active() {
 		t.Fatal("inactive")
 	}
 	call(command{Action: "select", ID: a.lib.Current().Profiles[1].ID}, 409)
@@ -99,7 +104,9 @@ func TestConnectionActions(t *testing.T) {
 	if handle.Running {
 		t.Fatal("still running")
 	}
-	call(start, 200)
+	if _, _, err := a.sessionAction(t.Context(), a.lib.Current(), start); err != nil || !a.active() {
+		t.Fatal("restart", err)
+	}
 	denied = true
 	call(command{Action: "recheck", ID: id}, 200)
 	if handle.Running || a.lib.Current().Status() != "revoked" {
@@ -127,7 +134,9 @@ const exampleData = `[
  {"remarks":"Не поддерживается","outbounds":[{"protocol":"freedom"}]}
 ]`
 
-func TestGroupChoice(t *testing.T) {
+// This legacy helper is not the router action. The action above must
+// never delegate manual selection to the historical ranking algorithm.
+func TestLegacyGroupHelper(t *testing.T) {
 	nodes := []subs.Node{{Name: "slow"}, {Name: "fast"}, {Name: "spare"}}
 	var tried []string
 	runs := 0

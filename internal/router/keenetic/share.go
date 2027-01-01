@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -21,23 +20,27 @@ import (
 // A separately provisioned kernel interface. Do not adopt a pre-existing
 // WireGuard interface, NDM service or unrelated peer.
 const (
-	shareDev  = "b2wg0"
-	sharePort = 51828
-	sharePeer = "10.214.84.2"
-	shareCIDR = sharePeer + "/32"
-	shareGW   = "10.214.84.1"
-	shareWAN  = "ppp0"
-	shareKey  = "share-server.key"
-	peerFile  = "peers.json"
+	shareDev       = "b2wg0"
+	sharePort      = 51828
+	sharePeer      = "10.214.84.2"
+	shareCIDR      = sharePeer + "/32"
+	shareGW        = "10.214.84.1"
+	legacyShareWAN = "ppp0" // migration of the old opt-in and its existing rules only
+	shareKey       = "share-server.key"
+	peerFile       = "peers.json"
 )
 
 var (
-	ErrShare    = errors.New("Вход WireGuard недоступен. Проверьте интерфейс, порт и настройки сервера.")
-	ErrTaken    = errors.New("Конфигурация уже выдана. Для замены сначала отзовите доступ.")
-	ErrEndpoint = errors.New("Укажите публичный IPv4 или прямое DNS-имя без схемы и порта.")
+	errNoShareRule   = errors.New("правило WireGuard отсутствует")
+	errCheckShareNAT = errors.New("нужна сверка правила WireGuard с таблицей NAT")
+	ErrShare         = errors.New("Вход WireGuard недоступен. Проверьте интерфейс, порт и настройки сервера.")
+	ErrTaken         = errors.New("Конфигурация уже выдана. Для замены сначала отзовите доступ.")
+	ErrEndpoint      = errors.New("Укажите публичный IPv4 или прямое DNS-имя без схемы и порта.")
 )
 
 type ShareStatus struct {
+	WAN           string `json:"wan,omitempty"`
+	Guarded       bool   `json:"guarded,omitempty"`
 	Enabled       bool   `json:"enabled"`
 	Ready         bool   `json:"ready"`
 	Endpoint      string `json:"endpoint"`
@@ -47,6 +50,7 @@ type ShareStatus struct {
 	Connected     bool   `json:"connected"`
 	LastHandshake int64  `json:"lastHandshake"`
 	ViaVPN        bool   `json:"viaVPN"`
+	PathUnknown   bool   `json:"pathUnknown,omitempty"`
 	Message       string `json:"message"`
 }
 type sharePeerRecord struct {
@@ -54,14 +58,20 @@ type sharePeerRecord struct {
 	Endpoint string `json:"endpoint"`
 }
 type Sharing struct {
-	linkUp  func() bool
-	mu      sync.Mutex
-	dir     string
-	server  string
-	command func(string) (string, error)
+	discover func() (shareUplink, error)
+	binding  string
+	legacy   bool
+	linkUp   func() bool
+	mu       sync.Mutex
+	dir      string
+	server   string
+	command  func(string) (string, error)
 }
 
 func shareCommand(line string) (string, error) {
+	if strings.HasPrefix(line, "iptables -t ") && strings.Contains(line, " -C ") {
+		return executeOperation(context.Background(), line, true)
+	}
 	if !strings.HasPrefix(line, "wg ") {
 		return execute(line)
 	}
@@ -77,27 +87,16 @@ func sharePermission(path string) bool {
 	st, e := os.Lstat(path)
 	return e == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode().Perm()&0077 == 0)
 }
-func shareFlag(dir string) bool {
+func shareFlag(dir string) (legacy, enabled bool) {
 	path := filepath.Join(dir, "share-wan")
 	if !sharePermission(path) {
-		return false
+		return false, false
 	}
-	b, e := os.ReadFile(path)
-	return e == nil && string(b) == shareWAN+"\n"
-}
-func shareWANAddr() string {
-	n, e := net.InterfaceByName(shareWAN)
+	b, e := readShareLine(path)
 	if e != nil {
-		return ""
+		return false, false
 	}
-	list, _ := n.Addrs()
-	for _, v := range list {
-		p, e := netip.ParsePrefix(v.String())
-		if e == nil && p.Addr().Is4() && wg.ValidEndpoint(p.Addr().String()) {
-			return p.Addr().String()
-		}
-	}
-	return ""
+	return b == legacyShareWAN, b == legacyShareWAN || b == "auto"
 }
 func (s *Sharing) readPeer() (sharePeerRecord, error) {
 	var p sharePeerRecord
@@ -207,13 +206,23 @@ func (s *Sharing) Status(tun bool) ShareStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, e := s.readPeer()
+	out.Guarded = s.Guarded()
 	out.Active = p.Public != ""
 	out.Endpoint = p.Endpoint
-	current := shareWANAddr()
+	up, err := s.currentWAN()
+	if err != nil {
+		out.Message, out.PathUnknown = err.Error(), true
+		return out
+	}
+	out.WAN = up.name
+	current := up.public
 	if !out.Active {
 		out.Endpoint = current
+		if current == "" {
+			out.Message = "Публичный IPv4 не определён. За NAT потребуется доступный извне адрес и проброс UDP у провайдера или на вышестоящем роутере."
+		}
 	}
-	if e != nil || !s.owned() || !s.matches(p) || !s.rulesPresent() || !s.linkUp() {
+	if e != nil || !s.owned() || !s.matches(p) || !s.rulesPresent(up.name) || !s.linkUp() {
 		out.Message = ErrShare.Error()
 		return out
 	}
@@ -232,6 +241,10 @@ func (s *Sharing) Status(tun bool) ShareStatus {
 		}
 	}
 	out.ViaVPN = tun && s.tunActive()
+	if check, e := s.currentWAN(); e != nil || check != up {
+		out.Ready, out.Connected, out.ViaVPN, out.PathUnknown = false, false, false, true
+		out.WAN, out.Message = "", errChangedWAN.Error()
+	}
 	return out
 }
 func (s *Sharing) Create(endpoint string) ([]byte, error) {
@@ -247,8 +260,15 @@ func (s *Sharing) Create(endpoint string) ([]byte, error) {
 	if p.Public != "" {
 		return nil, ErrTaken
 	}
-	if !s.owned() || !s.matches(p) || !s.rulesPresent() || !s.linkUp() {
+	up, e := s.currentWAN()
+	if e != nil {
+		return nil, e
+	}
+	if !s.owned() || !s.matches(p) || !s.rulesPresent(up.name) || !s.linkUp() {
 		return nil, ErrShare
+	}
+	if check, e := s.currentWAN(); e != nil || check != up {
+		return nil, errChangedWAN
 	}
 	pub, cfg, e := wg.Issue(s.server, endpoint, sharePort, netip.MustParseAddr(sharePeer), netip.MustParseAddr(shareGW))
 	if e != nil {
@@ -289,8 +309,18 @@ func (s *Sharing) Revoke() error {
 	return nil
 }
 func openSharing(dir string) (*Sharing, error) {
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 || !shareFlag(dir) || !filepath.IsAbs(dir) || strings.ContainsAny(dir, " \t\n\r") {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 || !filepath.IsAbs(dir) || strings.ContainsAny(dir, " \t\n\r") {
 		return nil, ErrShare
 	}
-	return &Sharing{dir: dir, command: shareCommand, linkUp: shareLinkUp}, nil
+	legacy, enabled := shareFlag(dir)
+	if !enabled {
+		return nil, ErrShare
+	}
+	binding, err := shareRuntimeFile()
+	if err != nil {
+		return nil, ErrShare
+	}
+	s := &Sharing{dir: dir, command: shareCommand, linkUp: shareLinkUp, legacy: legacy, binding: binding}
+	s.discover = func() (shareUplink, error) { return detectShareWAN(s.command) }
+	return s, nil
 }

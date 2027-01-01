@@ -46,6 +46,10 @@ func TestRouterImportAndRotation(t *testing.T) {
 		}
 	}
 	act(command{Action: "import", Source: subs.Source{URL: "https://unit.invalid/private-url"}}, 200)
+	if a.lib.Current().Selected != "" {
+		t.Fatal("unrequested selection")
+	}
+	act(command{Action: "select", ID: a.lib.Current().Profiles[0].ID}, 200)
 	initial := *a.lib.Current()
 	path := filepath.Join(a.dir, initial.Provider, "sub_main.yaml")
 	act(command{Action: "favorite", ID: initial.Selected}, 200)
@@ -60,31 +64,31 @@ func TestRouterImportAndRotation(t *testing.T) {
 		t.Fatal("probe wrote flash")
 	}
 	raw = strings.Replace(old, "unit.invalid", "next.invalid", 1)
-	canStart := false
+	starts := 0
 	a.start = func(_ context.Context, n subs.Node, _ int, _ int64) (probe.Session, probe.Result, error) {
+		starts++
 		if n.Host != "next.invalid" {
 			t.Fatal("stale server used")
 		}
-		if !canStart {
-			return nil, probe.Result{}, probe.ErrAccess
-		}
 		return &mock.Router{Running: true}, ok204(11), nil
 	}
-	act(command{Action: "start", ID: initial.Selected}, 200)
-	if a.active() || a.lib.Current().Status() != "unknown" {
-		t.Fatal("manual changed profile")
+	act(command{Action: "diagnose", ID: initial.Selected}, 200)
+	act(command{Action: "diagnoseAuto"}, 400)
+	if a.active() || a.lib.Current().Status() != "unknown" || a.lib.Current().Notice == "" || len(a.live) > 0 || starts != 0 {
+		t.Fatal("unreported change or launch before confirmation")
 	}
-	act(command{Action: "autoStart"}, 200)
-	if a.lib.Current().Notice == "" || len(a.live) > 0 {
-		t.Fatal("unreported rotation failure")
-	}
-	if _, err := os.Stat(path); err != nil || a.lib.Current().Provider != initial.Provider || a.active() {
+	if _, err := os.Stat(path); err != nil || a.lib.Current().Provider != initial.Provider || a.lib.Current().Selected != initial.Selected {
 		t.Fatal("discarded working list")
 	}
-	canStart = true
-	act(command{Action: "autoStart"}, 200)
+	act(command{Action: "check"}, 200)
+	if a.lib.Current().Selected != "" || a.lib.Current().Notice == "" || starts != 0 {
+		t.Fatal("changed endpoint selected automatically")
+	}
+	next := a.lib.Current().Profiles[0].ID
+	act(command{Action: "select", ID: next}, 200)
+	act(command{Action: "diagnose", ID: next}, 200)
 	l, err := subs.Open(a.dir)
-	if err != nil || !a.active() || l.Current().Provider == initial.Provider || l.Current().Selected != initial.Selected || !l.Current().Profiles[0].Favorite {
+	if err != nil || a.active() || l.Current().Provider == initial.Provider || l.Current().Selected != next || starts != 1 {
 		t.Fatal("rotation not committed", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -94,7 +98,7 @@ func TestRouterImportAndRotation(t *testing.T) {
 	a.fetch = func(context.Context, subs.Source) (subs.Subscription, error) {
 		return subs.Subscription{}, subs.ErrDenied
 	}
-	act(command{Action: "autoStart"}, 200)
+	act(command{Action: "diagnose", ID: next}, 200)
 	l, err = subs.Open(a.dir)
 	if err != nil || !l.Current().Revoked || a.active() || len(a.live) > 0 {
 		t.Fatal("revocation not persisted")

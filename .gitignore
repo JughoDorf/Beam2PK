@@ -45,6 +45,9 @@ backup*/
 **/.home-*.tmp
 **/.tun-client.once
 **/network.json
+**/network-mihomo.json
+**/network*.json.previous
+**/vpn-resume.json
 **/update.conf
 *.pem
 *.pfx

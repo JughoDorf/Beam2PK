@@ -40,6 +40,47 @@ architecture(){
   *) return 1 ;;
  esac
 }
+# Keep in sync with internal/probe/resources.go on kernels predating
+# MemAvailable. Only return integer MiB and a marker for estimates.
+memory_snapshot(){
+ awk '
+  NF==3 && $2 ~ /^[0-9]+$/ && $3=="kB" { kb[$1]=$2 }
+  END {
+   total=("MemTotal:" in kb) ? int(kb["MemTotal:"]/1024) : "?"
+   if ("MemAvailable:" in kb) { print total, int(kb["MemAvailable:"]/1024), "measured"; exit }
+   if (!("MemFree:" in kb)) { print total, "?", "unknown"; exit }
+   free=kb["MemFree:"]+0
+   if ("Cached:" in kb && "Shmem:" in kb && kb["Cached:"]+0 > kb["Shmem:"]+0)
+     free+=(kb["Cached:"]-kb["Shmem:"])/2
+   print total, int(free/1024), "estimate"
+  }' "$1"
+}
+report_memory(){
+ case "$3" in
+  estimate) echo "ОЗУ $1 МиБ · доступно около $2 МиБ по оценке старого ядра" ;;
+  measured) echo "ОЗУ $1 МиБ · доступно $2 МиБ" ;;
+  *) echo "Запас памяти неизвестен. Начните с проверки одного устройства."; return ;;
+ esac
+ if [ "$2" -lt 48 ]; then echo "Мало памяти для запуска VPN. Панель проверит запас перед включением."; fi
+}
+report_platform(){
+ free_mib=$(df -k /opt/etc 2>/dev/null | awk 'END {if (NF>=4 && $(NF-2) ~ /^[0-9]+$/) print int($(NF-2)/1024)}')
+ if [ -n "$free_mib" ]; then
+  echo "Свободно на /opt $free_mib МиБ. Для быстрой установки одного ядра нужен запас 100 МиБ, двух — 160 МиБ с учётом распаковки."
+ else
+  echo "Свободное место на /opt неизвестно."
+ fi
+ case "$cpu" in mips64*) echo "Для MIPS64 требуется поддержка 32-разрядных программ. Эта проверка её не подтверждает." ;; esac
+ if grep -qx TPROXY /proc/net/ip_tables_targets 2>/dev/null; then
+  echo "Цель TPROXY загружена. Поддержка всех правил ещё не проверена."
+ else
+  echo "Поддержка TProxy не подтверждена. Модуль может загружаться по запросу."
+ fi
+ if [ -r /proc/net/if_inet6 ] && awk '$6=="br0" && tolower($1) !~ /^fe[89ab]/ {found=1} END {exit !found}' /proc/net/if_inet6; then
+  echo "На br0 есть IPv6 вне link-local. Перехват домашней сети в этой версии требует IPv4 без такого IPv6."
+ fi
+ echo "Проверка не запускает VPN и не подтверждает скорость соединения."
+}
 detect(){
  cpu=$(uname -m)
  abi=$(od -An -tu1 -j5 -N1 "/proc/$$/exe" 2>/dev/null | tr -d '[:space:]')
@@ -49,11 +90,13 @@ detect(){
   if [ -r "$file" ]; then model=$(tr -d '\000' <"$file" | head -c 100); break; fi
  done
  if [ -z "$model" ]; then model=$(awk -F: '/^(system type|Hardware|machine)[[:space:]]*:/ {print $2;exit}' /proc/cpuinfo); fi
- total=$(awk '/^MemTotal:/ {print int($2/1024);exit}' /proc/meminfo)
- available=$(awk '/^MemAvailable:/ {print int($2/1024);exit}' /proc/meminfo)
- printf 'Модель %s · Linux %s · сборка %s · ОЗУ %s МиБ · доступно %s МиБ\n' "${model:-не определена}" "$cpu" "$arch" "${total:-?}" "${available:-?}"
+ printf 'Модель %s · Linux %s · сборка %s\n' "${model:-не определена}" "$cpu" "$arch"
+ snapshot=$(memory_snapshot /proc/meminfo 2>/dev/null) || snapshot='? ? unknown'
+ IFS=' ' read -r total available method <<EOF
+$snapshot
+EOF
+ report_memory "$total" "$available" "$method"
  if [ -c /dev/net/tun ]; then echo "TUN найден"; else echo "TUN недоступен"; fi
- if [ -n "$available" ] && [ "$available" -lt 48 ]; then echo "Мало памяти для запуска VPN. Панель проверит запас перед включением."; fi
 }
 backup(){
  bak=/opt/root/backup-beam2pk-$(date +%Y%m%d-%H%M)
@@ -67,8 +110,57 @@ backup(){
  for file in data start-lab.sh setup-home.sh start-local.sh beam2pk-share.sh rules update.conf beam2pk; do
   if [ -e "$base/$file" ]; then cp -a "$base/$file" "$saved/"; fi
  done
- if [ -f "$base/beam2pk" ]; then cmp -s "$base/beam2pk" "$saved/beam2pk" || die "Ошибка копирования."; fi
+ if [ "$existing" = 1 ]; then verify_backup; fi
  backed_up=1
+}
+# Gate only the commit. The live panel can still answer GETs and stop
+# requests. Never remove another installer's gate on an early failure.
+maintenance=/tmp/.beam2pk-maintenance
+holding=0
+begin_change(){
+ interrupted=0
+ trap 'interrupted=1' HUP INT TERM
+ if mkdir -m 700 "$maintenance"; then holding=1; fi
+ trap 'exit 1' HUP INT TERM
+ [ "$holding" = 1 ] && [ "$interrupted" = 0 ]
+}
+end_change(){
+ if [ "$holding" = 1 ]; then
+  rmdir "$maintenance" || return 1
+  holding=0
+ fi
+}
+# Verify both directions. A profile file removed after backup must not
+# disappear from the check just because its live glob no longer expands.
+same_file(){
+ [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$2" ] && [ ! -L "$2" ] && cmp -s "$1" "$2"
+}
+same_snapshot(){
+ [ -d "$1/data" ] && [ ! -L "$1/data" ] && [ -d "$2/data" ] && [ ! -L "$2/data" ] || return 1
+ [ ! -L "$1/data/xray-geo" ] && [ ! -L "$2/data/xray-geo" ] || return 1
+ for entry in beam2pk start-lab.sh update.conf data/home-https.json data/home-port data/subs.json data/device-id data/settings.json data/peers.json data/share-wan data/share-server.key data/share-smart data/state.json; do
+  if [ -e "$1/$entry" ] || [ -e "$2/$entry" ] || [ -L "$1/$entry" ] || [ -L "$2/$entry" ]; then
+   same_file "$1/$entry" "$2/$entry" || return 1
+  fi
+ done
+ for root in "$1" "$2"; do
+  for candidate in "$root"/data/*/sub_main.yaml "$root"/data/network*.json "$root"/data/network*.json.previous \
+    "$root"/data/xray-geo/*/sha256 "$root"/data/xray-geo/*/geosite.dat "$root"/data/xray-geo/*/geoip.dat; do
+   [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+   entry=${candidate#"$root"/}
+   if [ "$root" = "$2" ]; then
+    # All live entries have already been compared above.
+    [ -f "$1/$entry" ] && [ ! -L "$1/$entry" ] || return 1
+    continue
+   fi
+   [ ! -L "$1/${entry%/*}" ] && [ ! -L "$2/${entry%/*}" ] &&
+    same_file "$1/$entry" "$2/$entry" || return 1
+  done
+ done
+}
+verify_backup(){
+ same_file "$svc" "$bak/etc/init.d/S99beam2pk" || die "Изменилась служба панели. Повторите установку."
+ same_snapshot "$base" "$saved" || die "Файлы панели изменились или не скопированы. Установка остановлена."
 }
 download(){
  if [ -n "${BUNDLE_DIR:-}" ]; then
@@ -112,8 +204,19 @@ plan_quick(){
 # The saved command pins a trusted bootstrap. Resolve Latest once, verify
 # its Ed25519 signature and use one immutable tag for all remaining requests.
 resolve_quick(){
- output=$(SSL_CERT_FILE=/opt/etc/ssl/certs/ca-certificates.crt GOMAXPROCS=1 GOMEMLIMIT=20MiB "$1" --latest-release="$pinned_tag") ||
-  die "Не удалось подтвердить последний подписанный выпуск. Панель сохранена."
+ if ! output=$(SSL_CERT_FILE=/opt/etc/ssl/certs/ca-certificates.crt GOMAXPROCS=1 GOMEMLIMIT=20MiB "$1" --latest-release="$pinned_tag" 2>&1); then
+  # Older development builds advertised the flag without embedding a
+  # verifier. Only their exact disabled message permits bootstrapping
+  # from a pinned installer. Never retry a signature or network failure.
+  if [ "$1" = "$base/beam2pk" ]; then
+   case "$output" in
+    ????/??/??\ ??:??:??\ 'Подписанные обновления не настроены для этой установки.')
+     echo "Установленная сборка без проверки выпусков. Используем проверяющий модуль из закреплённого архива."
+     return 0 ;;
+   esac
+  fi
+  die "Проверка подписанного выпуска не прошла. Проверьте сеть и наличие стабильной версии не старше установленной. Панель сохранена."
+ fi
  set -f
  set -- $output
  set +f
@@ -203,6 +306,7 @@ add_engines(){
  # Existing installation: add missing files only. Hard links avoid a
  # check/overwrite race and let rollback identify exactly our new files.
  idle
+ verify_backup
  linking=1
  for f in $add_files; do
   [ ! -e "$base/$f" ] && [ ! -L "$base/$f" ] &&
@@ -212,37 +316,75 @@ add_engines(){
 }
 ready(){
  "$svc" status >/dev/null 2>&1 &&
- curl -q --noproxy '*' -fsS -m 2 -o /dev/null http://127.0.0.1:8088/api/state &&
+ code=$(curl -q --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/api/state) &&
+ [ "$code" = 200 ] &&
  netstat -lnt | awk -v addr="$addr:$home_port" '$4==addr && $6=="LISTEN" {ok=1} END{exit !ok}'
 }
+wait_ready(){
+ for n in 1 2 3 4 5 6 7 8; do
+  sleep 1
+  if ready; then return 0; fi
+ done
+ return 1
+}
 rollback(){
- trap - EXIT
+ rollback_status=0
+ if [ "$switched" = 1 ]; then
+  echo "Ошибка запуска. Выполняется откат." >&2
+  if [ -x "$svc" ] && [ ! "$work/old" -ef "$base/beam2pk" ]; then
+   "$svc" stop || die "Проверьте службу и копию $bak."
+  fi
+ fi
  if [ "$linking" = 1 ]; then
   for f in $add_files; do
-   if [ ! -L "$base/$f" ] && [ "$work/lab/$f" -ef "$base/$f" ]; then rm -f "$base/$f"; fi
+   if [ ! -L "$base/$f" ] && [ "$work/lab/$f" -ef "$base/$f" ]; then
+    rm -f "$base/$f" || die "Не удалось убрать добавленный файл. Проверьте копию $bak."
+   fi
   done
  fi
  if [ "$switched" = 1 ]; then
-  echo "Ошибка запуска. Выполняется откат." >&2
-  if [ -x "$svc" ]; then "$svc" stop || die "Проверьте службу и копию $bak."; fi
   if [ "$existing" = 1 ]; then
-   if [ ! "$work/old" -ef "$base/beam2pk" ]; then mv -f "$work/old" "$base/beam2pk"; fi
-   if [ "$running" = 1 ]; then "$svc" start; fi
+   if [ ! "$work/old" -ef "$base/beam2pk" ]; then
+    mv -f "$work/old" "$base/beam2pk" || die "Не удалось вернуть программу. Проверьте копию $bak."
+   fi
+   if [ "$running" = 1 ]; then
+    if "$svc" start && wait_ready; then
+     echo "Прежняя версия снова отвечает." >&2
+    else
+     echo "Прежняя программа возвращена, но запуск не подтверждён. Проверьте start.log и копию $bak." >&2
+     rollback_status=1
+    fi
+   fi
   else
-   if [ -f "$svc" ] && cmp -s "$svc" "$work/S99beam2pk"; then rm -f "$svc"; fi
-   if [ -d "$base" ]; then mv "$base" "$bak/incomplete"; fi
+   if [ -f "$svc" ] && cmp -s "$svc" "$work/S99beam2pk"; then rm -f "$svc" || return 1; fi
+   if [ -d "$base" ]; then mv "$base" "$bak/incomplete" || return 1; fi
   fi
  fi
- if [ -n "$work" ]; then rm -rf "$work"; fi
+ if [ -n "$work" ]; then rm -rf "$work" || return 1; fi
+ return "$rollback_status"
+}
+finish(){
+ status=$?
+ trap - EXIT
+ trap ':' HUP INT TERM
+ # Keep the gate until rollback completes, even on a failed rollback.
+ ( rollback ) || status=1
+ end_change || status=1
+ exit "$status"
+}
+lock_change(){
+ begin_change || die "Панель уже обслуживается или недоступен /tmp. Проверьте состояние установки."
 }
 main(){
  quick=0
  stable=0
  target=
  backed_up=0
+ work=''
+ removing=0
  case "${1:-}" in
   --check|'') ;;
-  --uninstall) ;;
+  --uninstall) removing=1 ;;
   --quick)
    quick=1
    choice=${2:-both}
@@ -252,8 +394,12 @@ main(){
   *) die "Использование: install.sh [--quick [both|xray|mihomo] | --check | --uninstall]" ;;
  esac
  [ "$#" -le 1 ] || die "Слишком много аргументов."
+ if [ "${1:-}" != --check ] && { [ -e "$maintenance" ] || [ -L "$maintenance" ]; }; then
+  die "Панель уже обслуживается. Дождитесь окончания операции."
+ fi
  [ "$(id -u)" = 0 ] && [ -x /opt/bin/sh ] && [ -d /opt/etc/init.d ] || die "Нужны root и готовая Entware."
  [ -d /opt/root ] || die "Нет каталога для копий /opt/root."
+ command -v rmdir >/dev/null || die "В Entware отсутствует rmdir."
  for d in "$base" /opt/etc/beam2pk "$svc"; do [ ! -L "$d" ] || die "Путь занят символической ссылкой."; done
  existing=0
  running=0
@@ -265,6 +411,7 @@ main(){
  fi
  if [ "${1:-}" != --uninstall ]; then
   detect
+  if [ "${1:-}" = --check ]; then report_platform; fi
   for x in curl sha256sum tar awk netstat cmp pidof readlink mktemp; do command -v "$x" >/dev/null || die "Отсутствует $x в Entware."; done
   read_home_port || die "Некорректный файл data/home-port. Нужен номер порта от 1024 до 65535."
   if [ "$existing" = 0 ] && netstat -lnt | awk '$4 ~ /:8088$/ {busy=1} END{exit !busy}'; then die "Порт 8088 занят."; fi
@@ -287,7 +434,7 @@ main(){
   idle
   if [ "$existing" = 1 ] && "$base/beam2pk" --help 2>&1 | grep -q -- '-latest-release '; then
    resolve_quick "$base/beam2pk"
-   if [ -z "$add_files" ] && printf '%s  %s\n' "$binary_sum" "$base/beam2pk" | sha256sum -c - >/dev/null 2>&1; then
+   if [ -n "$target" ] && [ -z "$add_files" ] && printf '%s  %s\n' "$binary_sum" "$base/beam2pk" | sha256sum -c - >/dev/null 2>&1; then
     echo "Уже установлена последняя версия. Перезапуск не требуется."
     return 0
    fi
@@ -304,9 +451,23 @@ main(){
    die "Сначала отзовите доступ клиента и отключите вход WireGuard по инструкции wireguard.md."
   fi
   backup
-  "$svc" stop
-  mv "$svc" "$bak/S99beam2pk.disabled"
-  if ! mv "$base" "$bak/removed"; then mv "$bak/S99beam2pk.disabled" "$svc"; die "Каталог остался на месте."; fi
+  trap end_change EXIT
+  trap 'exit 1' HUP INT TERM
+  lock_change
+  idle
+  verify_backup
+  if "$svc" status >/dev/null 2>&1; then current=1; else current=0; fi
+  [ "$current" = "$running" ] || die "Состояние службы изменилось. Повторите удаление."
+  trap ':' HUP INT TERM
+  if ! "$svc" stop || ! ( idle; verify_backup ) || ! mv "$svc" "$bak/S99beam2pk.disabled"; then
+   if [ "$running" = 1 ]; then "$svc" start; fi
+   die "Удаление остановлено до переноса данных. Проверьте состояние службы."
+  fi
+  if ! mv "$base" "$bak/removed"; then
+   mv "$bak/S99beam2pk.disabled" "$svc"
+   if [ "$running" = 1 ]; then "$svc" start; fi
+   die "Каталог остался на месте."
+  fi
   echo "Панель снята с автозагрузки. Данные и ядра сохранены в $bak/removed."
   return 0
  fi
@@ -337,7 +498,7 @@ main(){
  work=$(mktemp -d /opt/etc/beam2pk/.install-XXXXXXXX) || die "Нет места для подготовки."
  switched=0
  linking=0
- trap rollback EXIT
+ trap finish EXIT
  trap 'exit 1' HUP INT TERM
  name=beam2pk-linux-$arch.tar.gz
  mkdir -p "$work/lab/rules"
@@ -363,6 +524,7 @@ main(){
  if [ "$quick" = 1 ]; then
   prepare_engines
   if [ "$existing" = 1 ]; then
+   lock_change
    if [ -n "$add_files" ]; then add_engines; fi
    if [ "$stable" = 1 ]; then install_panel; fi
    linking=0
@@ -370,6 +532,7 @@ main(){
    return 0
   fi
  fi
+ lock_change
  install_panel
 }
 manifest_sum(){
@@ -386,14 +549,23 @@ manifest_sum(){
 install_panel(){
  if [ "$existing" = 1 ]; then
   if cmp -s "$base/beam2pk" "$work/lab/beam2pk"; then echo "Уже установлена эта сборка."; return 0; fi
+  # Optional for pre-gate releases. Require a live, unambiguous off
+  # state after taking the maintenance gate, before any service stop.
+  if [ "${BEAM2PK_REQUIRE_IDLE:-0}" = 1 ]; then
+   [ "$holding" = 1 ] && [ "$running" = 1 ] &&
+    GOMAXPROCS=1 GOMEMLIMIT=20MiB "$work/lab/beam2pk" --check-live-idle ||
+    die "Не подтверждено выключение VPN. Панель оставлена без перезапуска."
+  fi
   idle
-  cmp -s "$saved/beam2pk" "$base/beam2pk" || die "Панель изменилась во время установки."
+  verify_backup
   if "$svc" status >/dev/null 2>&1; then current=1; else current=0; fi
   [ "$current" = "$running" ] || die "Состояние службы изменилось. Повторите установку."
   # Keep the previous inode for rollback even if free space runs out.
   ln "$base/beam2pk" "$work/old" || die "Не удалось сохранить предыдущую версию."
   switched=1
   if [ "$running" = 1 ]; then "$svc" stop; fi
+  idle
+  verify_backup
   mv -f "$work/lab/beam2pk" "$base/beam2pk"
   if [ "$running" = 0 ]; then switched=0; echo "Панель обновлена и оставлена выключенной."; return 0; fi
  else
@@ -418,10 +590,9 @@ install_panel(){
   mv "$work/service" "$svc"
  fi
  "$svc" start
- for n in 1 2 3 4 5 6 7 8; do
-  sleep 1
-  if ready; then
+ if wait_ready; then
    switched=0
+   linking=0
    echo "Панель доступна https://$addr:$home_port/"
    if [ "$existing" = 1 ]; then
     echo "Панель обновлена."
@@ -432,14 +603,30 @@ install_panel(){
     if [ ! -x "$base/b2core" ]; then echo "Для обычных списков добавьте проверенное ядро $base/b2core ($arch)."; fi
    fi
    return 0
-  fi
- done
+ fi
  die "Панель не ответила."
 }
 idle(){
+ if [ -e "$base/data/vpn-resume.json" ] || [ -L "$base/data/vpn-resume.json" ]; then
+  die "Сохранён автозапуск VPN. Выключите VPN или отмените восстановление в панели перед установкой."
+ fi
  if pidof b2core >/dev/null 2>&1 || pidof b2xcore >/dev/null 2>&1 || [ -e /sys/class/net/b2pktun0 ]; then die "Сначала выключите VPN и прокси Beam2PK."; fi
  for pid in $(pidof crond 2>/dev/null || true); do
   case "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" in /tmp/beam2pk-watch-*) die "Сначала отмените автопереподключение в Beam2PK." ;; esac
  done
+ if [ "$existing" = 1 ] && { [ -e "$base/data/state.json" ] || [ -L "$base/data/state.json" ]; }; then
+  # Older versions did not expose a read-only status check. During
+  # migration the staged, verified program can validate their marker.
+  validator="$base/beam2pk"
+  if [ -n "$work" ] && [ -x "$work/lab/beam2pk" ]; then validator="$work/lab/beam2pk"; fi
+  help=$(GOMAXPROCS=1 GOMEMLIMIT=20MiB "$validator" --help 2>&1) ||
+   die "Панель не смогла подтвердить поддержку проверки состояния. Замена остановлена."
+  if printf '%s\n' "$help" | grep -q -- '-check-update-state'; then
+   GOMAXPROCS=1 GOMEMLIMIT=20MiB "$validator" --check-update-state --data-dir "$base/data" ||
+    die "Очистка правил VPN не подтверждена. Проверьте состояние в панели."
+  elif [ "$removing" = 1 ]; then
+   die "Старая панель не умеет подтвердить очистку правил. Перед удалением обновите её до версии с проверкой состояния."
+  fi
+ fi
 }
 main "$@"

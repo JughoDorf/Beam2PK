@@ -2,13 +2,12 @@ package web
 
 import (
 	"beam2pk/internal/probe"
-	"beam2pk/internal/router/mock"
 	"beam2pk/internal/subs"
 	"context"
 	"testing"
 )
 
-func TestRelayOnlyForBrokenProfiles(t *testing.T) {
+func TestSavedRelayCannotChangeManualSelection(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	s, e := subs.Parse([]byte(exampleData))
@@ -36,43 +35,29 @@ func TestRelayOnlyForBrokenProfiles(t *testing.T) {
 		if count == 1 && len(ns) == 2 && ns[0].Via == nil && ns[1].Via == nil {
 			return []probe.Result{{Problem: probe.Timeout}, {HTTPStatus: 204, MS: 77}}, nil
 		}
-		if count == 2 && len(ns) == 1 && ns[0].Via != nil && ns[0].Via.Host == "north.invalid" && ns[0].Host == "west.invalid" {
-			return []probe.Result{{HTTPStatus: 204, MS: 30, ViaRelay: true}}, nil
-		}
-		t.Fatal("wrong routes")
+		t.Fatal("implicit relay or extra scan")
 		return nil, nil
 	}
 	if _, _, e = a.measure(ctx, selected, ""); e != nil {
 		t.Fatal(e)
 	}
-	if count != 2 || a.live[exitID].MS != 30 || !a.live[exitID].ViaRelay || a.live[relayID].ViaRelay || a.live[selected.Profiles[0].ID].MS != 77 {
-		t.Fatal("changed the working group")
+	if count != 1 || a.live[exitID].MS != 0 || a.live[exitID].Problem != probe.Timeout || a.live[relayID].MS != 77 || len(a.live) != 2 {
+		t.Fatal("unexpected fallback or measurement of an unselected group")
 	}
-	if a.live[exitID].DirectProblem != probe.Timeout {
-		t.Fatal("missing direct error")
+	if _, _, err := a.measure(ctx, selected, selected.Profiles[0].ID); err != errMember || count != 1 {
+		t.Fatal("probed a group without an explicit server", err)
 	}
 	selected.Selected = exitID
 	attempts := 0
 	a.start = func(_ context.Context, n subs.Node, _ int, _ int64) (probe.Session, probe.Result, error) {
 		attempts++
-		if n.Host != "west.invalid" {
-			t.Fatal("wrong exit")
+		if n.Host != "west.invalid" || n.Via != nil {
+			t.Fatal("unexpected exit or relay")
 		}
-		if n.Via == nil {
-			return nil, probe.Result{}, probe.ErrAccess
-		}
-		if n.Via.Host != "north.invalid" {
-			t.Fatal("wrong entry")
-		}
-		return &mock.Router{Running: true}, probe.Result{HTTPStatus: 204, MS: 45, ViaRelay: true}, nil
+		return nil, probe.Result{}, probe.ErrAccess
 	}
-	for _, want := range []int{2, 2} {
-		attempts = 0
-		if _, _, err := a.sessionAction(ctx, selected, command{Action: "start", ID: exitID}); err != nil || !a.active() || !a.conn.viaRelay || attempts != want {
-			t.Fatal("start", err, attempts)
-		}
-		a.stop("")
-		a.live = nil
+	if _, _, err := a.sessionAction(ctx, selected, command{Action: "start", ID: exitID}); err != probe.ErrAccess || attempts != 1 || a.active() || selected.Selected != exitID {
+		t.Fatal("implicit relay on failure", err, attempts)
 	}
 	count = 0
 	if _, _, err := a.measureRoutes(ctx, selected, "", false); err != nil || count != 1 || !a.live[exitID].OnlyDirect || a.live[exitID].MS != 0 || a.live[exitID].Problem != probe.Timeout || selected.RelayID != relayID {
@@ -81,7 +66,7 @@ func TestRelayOnlyForBrokenProfiles(t *testing.T) {
 	if _, _, err := a.apply(ctx, &a.lib, command{Action: "relay"}); err != nil || selected.RelayID != "" {
 		t.Fatal("relay still enabled")
 	}
-	if _, _, err := a.sessionAction(ctx, selected, command{Action: "start", ID: exitID}); err != probe.ErrAccess || a.active() {
+	if _, _, err := a.sessionAction(ctx, selected, command{Action: "start", ID: exitID}); err != probe.ErrAccess || attempts != 2 || a.active() {
 		t.Fatal("fallback after disabling")
 	}
 	if _, ok := relayed(subs.Node{TLS: false}, &subs.Node{TLS: true}); ok {

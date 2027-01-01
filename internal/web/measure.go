@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"time"
 
 	"beam2pk/internal/probe"
@@ -19,6 +20,7 @@ type sample struct {
 	candidates    []rankedNode
 	probe.Result
 	Session bool
+	Partial bool // A single successful exit does not measure the remaining group members.
 	At      int64
 	Passed  int
 }
@@ -39,11 +41,34 @@ func canProbe(s *subs.Subscription) bool {
 }
 func (a *app) recent(s *subs.Subscription, id string) sample {
 	v := a.live[id]
-	if !canProbe(s) || s.Status() == "unknown" || time.Now().Unix()-v.At >= lifetime {
+	if !canProbe(s) || s.Status() == "unknown" || !v.fresh(time.Now().Unix()) {
 		return sample{}
 	}
 	return v
 }
+
+func (v sample) fresh(now int64) bool {
+	return v.At > 0 && v.At <= now && now-v.At < lifetime
+}
+
+// Under a.mu, once per snapshot. Release expired candidate lists without
+// a background sweeper. Never return the map to the HTTP encoder.
+func (a *app) recentSamples(s *subs.Subscription, now int64) map[string]sample {
+	if !canProbe(s) || s.Status() == "unknown" {
+		a.live = nil
+		return nil
+	}
+	for id, v := range a.live {
+		if !v.fresh(now) {
+			delete(a.live, id)
+		}
+	}
+	if len(a.live) == 0 {
+		a.live = nil
+	}
+	return a.live
+}
+
 func failure(s *subs.Subscription, e error) {
 	s.Checked = time.Now().Unix()
 	s.Access = "unknown"
@@ -57,7 +82,7 @@ func failure(s *subs.Subscription, e error) {
 }
 
 func (a *app) measure(ctx context.Context, s *subs.Subscription, only string) (bool, string, error) {
-	return a.measureRoutes(ctx, s, only, true)
+	return a.measureRoutes(ctx, s, only, false)
 }
 
 func (a *app) measureRoutes(ctx context.Context, s *subs.Subscription, only string, allowRelay bool) (bool, string, error) {
@@ -67,6 +92,12 @@ func (a *app) measureRoutes(ctx context.Context, s *subs.Subscription, only stri
 	var profiles []subs.Profile
 	for _, p := range s.Profiles {
 		if only == "" || p.ID == only {
+			if len(p.Members) > 1 && (p.ID != s.Selected || s.Member == 0) {
+				if only != "" {
+					return false, "", errMember
+				}
+				continue
+			}
 			profiles = append(profiles, p)
 		}
 	}
@@ -84,6 +115,18 @@ func (a *app) measureRoutes(ctx context.Context, s *subs.Subscription, only stri
 	}
 	if nodes == nil {
 		return true, "", nil
+	}
+	if !s.NativeXray {
+		for i, p := range profiles {
+			if p.Pinned != "" {
+				for _, j := range p.Members {
+					if j >= 0 && j < len(nodes) && nodes[j].Name == p.Pinned {
+						profiles[i].Members = []int{j}
+						break
+					}
+				}
+			}
+		}
 	}
 	return a.measureVerified(ctx, s, profiles, nodes, allowRelay, nil)
 }
@@ -131,7 +174,7 @@ func (a *app) measureVerified(ctx context.Context, s *subs.Subscription, profile
 	}
 	measured, e := a.run(measureCtx, unique)
 	if e != nil {
-		if a.trial != nil {
+		if a.trial != nil || errors.Is(e, probe.ErrCoreSlow) || errors.Is(e, probe.ErrCoreHandshake) {
 			return false, "", e
 		}
 		return false, "", probe.ErrCore
@@ -205,110 +248,138 @@ func (a *app) measureVerified(ctx context.Context, s *subs.Subscription, profile
 	return s.Kind == "url", "", nil
 }
 
-const profilesChanged = "Провайдер изменил профили. Обновите подписку и повторите проверку."
+const profilesChanged = "Список профилей изменился. Обновите подписку и проверьте выбор профиля."
+
+var errCatalogChanged = errors.New(profilesChanged)
+var errLocalCatalog = errors.New("Не удалось прочитать сохранённые профили. Проверьте накопитель или восстановите копию данных.")
+
+// A provider may reorder profiles, renew a UUID or add unrelated servers.
+// Only request-local copies can refer to the freshly downloaded generation.
+func bindFreshProfiles(s, fresh *subs.Subscription, saved []subs.Node, targets []subs.Profile) bool {
+	if len(targets) == 0 || !canProbe(s) || !canProbe(fresh) ||
+		fresh.Kind != "url" || fresh.Source != s.Source || !sameFormat(fresh.Format, s.Format) || len(fresh.Nodes) == 0 {
+		return false
+	}
+	pairs := pairProfiles(s.Profiles, saved, fresh)
+	for i, p := range targets {
+		q := pairs[p.Name]
+		if q == nil || len(q.Members) == 0 || s.NativeXray && len(q.XrayJSON) == 0 {
+			return false
+		}
+		next := *q
+		next.ID, next.Favorite = p.ID, p.Favorite
+		if p.ID == s.Selected {
+			member, ok := matchMember(p, s.Member, saved, next, fresh.Nodes)
+			if !ok || pinSelected(s, &next, fresh.Nodes, member) != nil {
+				return false
+			}
+		} else {
+			// A latency result must not be attributed to a different server.
+			a, b := nativeMembers(p, saved), nativeMembers(next, fresh.Nodes)
+			if len(a) == 0 || !slices.Equal(a, b) {
+				return false
+			}
+		}
+		targets[i] = next
+	}
+	return true
+}
 
 // A nil list without an error means that the new refusal must be persisted.
 func (a *app) verifiedNodes(ctx context.Context, s *subs.Subscription, targets ...subs.Profile) ([]subs.Node, error) {
-	return a.verifyProvider(ctx, s, nil, targets...)
+	return a.verifyProvider(ctx, s, false, targets...)
 }
 
-// Only an explicit automatic start may propose a rotation. Manual starts,
-// measurements and LAN trials must keep the selection pinned.
-func (a *app) verifyProvider(ctx context.Context, s *subs.Subscription, rotation *subs.Subscription, targets ...subs.Profile) ([]subs.Node, error) {
+// Only a manual refresh can replace the catalog.
+func (a *app) verifyProvider(ctx context.Context, s *subs.Subscription, launch bool, targets ...subs.Profile) ([]subs.Node, error) {
+	// Measurements return the updated subscription. Router launches also
+	// need the typed reason for retry scheduling, never parsed UI text.
+	reject := func(err error) ([]subs.Node, error) {
+		a.live = nil
+		failure(s, err)
+		if launch {
+			return nil, err
+		}
+		a.noteFailure(err)
+		return nil, nil
+	}
 	nodes, e := s.ProviderNodes(a.dir)
 	if e != nil {
 		a.live = nil
-		return nil, errors.New("Локальная копия профилей повреждена. Обновите подписку.")
+		return nil, errLocalCatalog
+	}
+	for i := range targets {
+		if err := pinSelected(s, &targets[i], nodes, s.Member); err != nil {
+			return nil, err
+		}
 	}
 	if s.NativeXray && (s.Kind != "url" || s.Format != "Xray JSON") {
 		return nil, probe.ErrProfile
 	}
 	if s.Kind == "url" {
 		// Never send a cached credential to a node after a failed provider check.
-		fresh, err := a.fetch(ctx, s.Source)
+		fresh, err := a.fetchSubscription(ctx, s.Source)
 		if ctx.Err() != nil {
+			if launch {
+				return nil, ctx.Err()
+			}
 			return nil, errors.New("Проверка отменена.")
 		}
 		if err != nil {
-			a.live = nil
-			failure(s, err)
-			return nil, nil
+			return reject(err)
 		}
-		if !sameProfiles(s.Profiles, nodes, fresh) {
+		if fresh.Kind != "url" || !sameFormat(fresh.Format, s.Format) ||
+			fresh.Source != s.Source || !canProbe(&fresh) {
+			return reject(errCatalogChanged)
+		}
+		pairs := verifiedProfiles(s.Profiles, nodes, &fresh)
+		rotated := pairs == nil
+		if rotated {
 			a.live = nil
-			if rotation != nil && fresh.Kind == "url" && fresh.Source == s.Source && fresh.Format == s.Format &&
-				len(fresh.Nodes) > 0 && len(fresh.Profiles) > 0 && canProbe(&fresh) {
-				retainChoices(s, &fresh, time.Now().Unix())
-				a.policy(&fresh)
-				*rotation = fresh
-				return fresh.Nodes, nil
+			if a.trial == nil || !a.trial.Profiles() || !bindFreshProfiles(s, &fresh, nodes, targets) {
+				return reject(errCatalogChanged)
 			}
-			failure(s, errors.New(profilesChanged))
-			return nil, nil
+			nodes = fresh.Nodes
+		}
+		if a.conn.core != nil && s.NativeXray && a.trial.Profiles() {
+			// A running local proxy cannot adopt new credentials in place.
+			verified := false
+			for _, p := range targets {
+				if p.ID == s.Selected && len(a.conn.members) > 0 {
+					verified = slices.Equal(a.conn.members, nativeMembers(p, nodes))
+				}
+			}
+			if !verified {
+				return reject(errCatalogChanged)
+			}
 		}
 		s.Checked = time.Now().Unix()
 		s.Used = fresh.Used
+		s.UsageKnown = fresh.UsageKnown
 		s.Total = fresh.Total
 		s.Expires = fresh.Expires
 		s.Notice = ""
 		s.Access = ""
-		if s.NativeXray {
-			docs := map[string][]byte{}
-			for _, p := range fresh.Profiles {
-				docs[p.Name] = p.XrayJSON
-			}
+		if s.NativeXray && !rotated {
 			for i, p := range targets {
-				if len(docs[p.Name]) == 0 {
+				q := pairs[p.Name]
+				if q == nil || len(q.XrayJSON) == 0 {
 					return nil, probe.ErrProfile
 				}
-				targets[i].XrayJSON = docs[p.Name]
+				targets[i].XrayJSON = q.XrayJSON
 			}
 		}
 	}
 	return nodes, nil
 }
 
-func sameNodes(saved, fresh []subs.Node) bool {
-	return len(saved) > 0 && reflect.DeepEqual(saved, fresh)
-}
-
-// Node names are derived from normalized connection parameters during import.
-// Provider reordering is harmless, while a changed credential requires a refresh.
-func sameProfiles(saved []subs.Profile, nodes []subs.Node, fresh subs.Subscription) bool {
-	if len(saved) != len(fresh.Profiles) || len(nodes) != len(fresh.Nodes) {
-		return false
+// YAML omits an empty ALPN list. Compare it like an absent list without
+// modifying the provider's JSON, stored node names or credential checks.
+func sameCatalogNode(a, b *subs.Node) bool {
+	if len(a.ALPN) == 0 && len(b.ALPN) == 0 && (a.ALPN == nil) != (b.ALPN == nil) {
+		left, right := *a, *b
+		left.ALPN, right.ALPN = nil, nil
+		return reflect.DeepEqual(left, right)
 	}
-	current := make(map[string]int, len(fresh.Nodes))
-	for i, n := range fresh.Nodes {
-		current[n.Name] = i
-	}
-	for _, n := range nodes {
-		i, ok := current[n.Name]
-		if !ok || !reflect.DeepEqual(n, fresh.Nodes[i]) {
-			return false
-		}
-	}
-	byName := make(map[string]subs.Profile, len(fresh.Profiles))
-	for _, q := range fresh.Profiles {
-		byName[q.Name] = q
-	}
-	for _, p := range saved {
-		q, ok := byName[p.Name]
-		if !ok || q.Country != p.Country || len(p.Members) != len(q.Members) {
-			return false
-		}
-		keys := map[string]bool{}
-		for _, i := range q.Members {
-			if i < 0 || i >= len(fresh.Nodes) {
-				return false
-			}
-			keys[fresh.Nodes[i].Name] = true
-		}
-		for _, i := range p.Members {
-			if i < 0 || i >= len(nodes) || !keys[nodes[i].Name] {
-				return false
-			}
-		}
-	}
-	return true
+	return reflect.DeepEqual(a, b)
 }

@@ -22,8 +22,8 @@ import (
 	"beam2pk/internal/subs"
 )
 
-// A test double accepts only this test's UUID and a single, fixed loopback TLS
-// destination. It cannot forward to any address supplied by a client.
+// A test double accepts only this test's UUID and explicitly assigned loopback
+// destinations. It cannot forward to an arbitrary client-supplied address.
 func TestMihomoLoopback(t *testing.T) {
 	exe := os.Getenv("BEAM2PK_TEST_CORE")
 	if exe == "" {
@@ -34,8 +34,12 @@ func TestMihomoLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	var requests atomic.Int32
+	var resumed atomic.Int32
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.TLS.DidResume {
+			resumed.Add(1)
+		}
 		if r.URL.Path == "/stall" {
 			select {
 			case <-r.Context().Done():
@@ -56,7 +60,7 @@ func TestMihomoLoopback(t *testing.T) {
 	addr := target.Listener.Addr().(*net.TCPAddr)
 	const uuid = "11111111-2222-4333-8444-555555555555"
 	const localAlias = "fixture.localhost"
-	fixture := func(addr *net.TCPAddr, counter *atomic.Int32) net.Listener {
+	fixture := func(primary *net.TCPAddr, counter *atomic.Int32, additional ...*net.TCPAddr) net.Listener {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -79,7 +83,18 @@ func TestMihomoLoopback(t *testing.T) {
 						return
 					}
 					var dest [4]byte
-					if _, e := io.ReadFull(c, dest[:]); e != nil || dest[0] != 1 || int(binary.BigEndian.Uint16(dest[1:3])) != addr.Port {
+					if _, e := io.ReadFull(c, dest[:]); e != nil || dest[0] != 1 {
+						return
+					}
+					addr := primary
+					port := int(binary.BigEndian.Uint16(dest[1:3]))
+					for _, extra := range additional {
+						if port == extra.Port {
+							addr = extra
+							break
+						}
+					}
+					if port != addr.Port || !addr.IP.IsLoopback() {
 						return
 					}
 					switch dest[3] {
@@ -173,6 +188,22 @@ func TestMihomoLoopback(t *testing.T) {
 		got := s.Check(ctx)
 		if !got.Accessible() || !got.Backup || ctx.Err() != nil || exitHits.Load() != before+2 {
 			t.Fatal("expected 204 via the same VLESS exit before deadline", got, ctx.Err(), exitHits.Load()-before)
+		}
+		prev := resumed.Load()
+		if got = s.Check(t.Context()); !got.Accessible() || !got.Backup || exitHits.Load() != before+3 || resumed.Load() != prev+1 {
+			t.Fatal("expected fresh VLESS request and TLS resumption on the healthy target", got, exitHits.Load()-before)
+		}
+		live := s.(*localSession)
+		live.runner.target = target.URL
+		live.runner.alternate = target.URL + "/redirect"
+		if got = s.Check(t.Context()); !got.Accessible() || got.Backup || exitHits.Load() != before+5 {
+			t.Fatal("expected primary recovery", got, exitHits.Load()-before)
+		}
+		if got = s.Check(t.Context()); !got.Accessible() || got.Backup || exitHits.Load() != before+6 {
+			t.Fatal("retried unhealthy backup", got, exitHits.Load()-before)
+		}
+		if r.tlsConfig.ClientSessionCache != nil {
+			t.Fatal("gateway TLS cache leaked into candidate measurements")
 		}
 	})
 	previous := requests.Load()
@@ -339,7 +370,7 @@ func TestMihomoLoopback(t *testing.T) {
 			t.Fatal("batched exits must isolate failures and share duplicates", tested, e)
 		}
 	})
-	t.Run("router Xray real exit and exclusion", func(t *testing.T) {
+	t.Run("router Xray explicit exit only", func(t *testing.T) {
 		exe := os.Getenv("BEAM2PK_TEST_XRAY")
 		if exe == "" {
 			t.Skip("set BEAM2PK_TEST_XRAY")
@@ -364,10 +395,13 @@ func TestMihomoLoopback(t *testing.T) {
 		access := func(x Runner, sub subs.Subscription) (string, *atomic.Int32) {
 			t.Helper()
 			session, res, name, err := x.StartXray(context.Background(), sub.Profiles[0], sub.Nodes, true, 0, 0)
-			if err != nil || !res.Accessible() {
+			if err != nil || !res.Accessible() || session == nil {
 				t.Fatal("connect", err, res)
 			}
 			defer session.Stop()
+			if name != sub.Profiles[0].Pinned {
+				t.Fatal("verified a different exit")
+			}
 			var counter *atomic.Int32
 			for _, node := range sub.Nodes {
 				if node.Name == name {
@@ -394,20 +428,107 @@ func TestMihomoLoopback(t *testing.T) {
 			}
 			return name, counter
 		}
+		refuse := func(want error) {
+			t.Helper()
+			hitsA, hitsB := a.Load(), b.Load()
+			handle, _, _, err := xr.StartXray(t.Context(), sub.Profiles[0], sub.Nodes, true, 0, 0)
+			if handle != nil {
+				handle.Stop()
+				t.Fatal("started a listener without a valid explicit choice")
+			}
+			if err != want || hitsA != a.Load() || hitsB != b.Load() {
+				t.Fatal("unexpected refusal or traffic to another exit", err)
+			}
+		}
+		refuse(errNativeExits)
+		sub.Profiles[0].Pinned = sub.Nodes[0].Name
 		name, previous := access(xr, sub)
+		if previous != &a || b.Load() != 0 {
+			t.Fatal("unselected listener received traffic")
+		}
 		oldHits := previous.Load()
 		xr.ExcludeExit = name
+		refuse(ErrExitPolicy)
+		xr.ExcludeExit = ""
+		sub.Profiles[0].Pinned = sub.Nodes[1].Name
 		other, current := access(xr, sub)
-		if other == name || previous == current || previous.Load() != oldHits {
-			t.Fatal("reused excluded endpoint")
+		if other == name || current != &b || previous.Load() != oldHits {
+			t.Fatal("explicit switch did not isolate the selected listener")
 		}
-		t.Log("both checks and client requests reached only the selected VLESS listener, previous listener received no further requests")
 		xr.Routing = RouteOptions{Mode: "custom", VPN: []string{localAlias}, Direct: []string{"127.0.0.1"}}
-		other, current = access(xr, sub)
-		if other == name || previous == current || previous.Load() != oldHits {
-			t.Fatal("custom reused excluded endpoint")
+		again, current := access(xr, sub)
+		if again != other || current != &b || previous.Load() != oldHits {
+			t.Fatal("custom routing changed the selected endpoint")
 		}
 	})
+	// Use a hostname distinct from the health-check target. Normal clients
+	// must traverse the selected VLESS exit without relying on a check rule.
+	for _, engine := range []string{"Mihomo", "Xray"} {
+		t.Run("application proxy "+engine, func(t *testing.T) {
+			plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != "GET" || req.URL.RequestURI() != "/app?test=1" || !strings.HasPrefix(req.Host, localAlias+":") {
+					w.WriteHeader(400)
+					return
+				}
+				w.WriteHeader(204)
+			}))
+			defer plain.Close()
+			plainAddr := plain.Listener.Addr().(*net.TCPAddr)
+			var hits atomic.Int32
+			endpoint := fixture(addr, &hits, plainAddr)
+			node := n
+			node.Port = endpoint.Addr().(*net.TCPAddr).Port
+			local := r
+			var session Session
+			var result Result
+			var err error
+			if engine == "Xray" {
+				path := os.Getenv("BEAM2PK_TEST_XRAY")
+				if path == "" {
+					t.Skip("set BEAM2PK_TEST_XRAY")
+				}
+				local.executable, err = filepath.Abs(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				local.pin = func(_ context.Context, v subs.Node) (subs.Node, error) { v.Host = node.Host; return v, nil }
+				data := fmt.Sprintf(`{"outbounds":[{"protocol":"vless","tag":"vpn","settings":{"address":"test.invalid","port":%d,"id":"%s","encryption":"none"},"streamSettings":{"network":"tcp"}}]}`, node.Port, uuid)
+				sub, errParse := subs.Parse([]byte(data))
+				if errParse != nil {
+					t.Fatal(errParse)
+				}
+				session, result, _, err = local.StartXray(t.Context(), sub.Profiles[0], sub.Nodes, true, 0, 0)
+			} else {
+				session, result, err = local.Start(t.Context(), node, 0, 0)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Stop()
+			if !result.Accessible() || hits.Load() != 1 {
+				t.Fatal("preflight missed the VLESS fixture")
+			}
+			proxy := &url.URL{Scheme: "http", Host: session.(*localSession).address}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}, Timeout: 4 * time.Second}
+			resp, err := client.Get(fmt.Sprintf("http://%s:%d/app?test=1", localAlias, plainAddr.Port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 204 || hits.Load() != 2 {
+				t.Fatalf("HTTP status %d, exit hits %d", resp.StatusCode, hits.Load())
+			}
+			local.target = fmt.Sprintf("https://%s:%d/", localAlias, addr.Port)
+			local.tlsConfig = &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}
+			for i, scheme := range []string{"http", "socks5"} {
+				proxy.Scheme = scheme
+				got := local.once(t.Context(), proxy)
+				if !got.Accessible() || hits.Load() != int32(i+3) {
+					t.Fatalf("%s missed VLESS exit: %+v, exit hits %d", scheme, got, hits.Load())
+				}
+			}
+		})
+	}
 	t.Run("expiry", func(t *testing.T) {
 		s, _, err := r.Start(context.Background(), n, 0, time.Now().Unix()+2)
 		if err != nil {

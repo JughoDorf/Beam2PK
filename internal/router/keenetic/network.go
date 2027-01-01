@@ -2,7 +2,7 @@ package keenetic
 
 import (
 	"context"
-	"net"
+	"iter"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -19,8 +19,22 @@ type Device struct {
 }
 
 func validMAC(s string) bool {
-	hw, e := net.ParseMAC(s)
-	return e == nil && len(hw) == 6 && hw[0]&1 == 0 && s == hw.String() && s != "00:00:00:00:00:00"
+	// Policy selectors are already canonical. Validate in place on every
+	// pass without parsing and rendering each address again.
+	if len(s) != 17 || s == "00:00:00:00:00:00" || !strings.ContainsRune("02468ace", rune(s[1])) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i%3 == 2 {
+			if c != ':' {
+				return false
+			}
+		} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *Trial) Devices(ctx context.Context) ([]Device, error) {
@@ -120,6 +134,7 @@ type networkPolicy struct {
 	mode, scope string
 	sources     []string
 	sample      netip.Addr
+	ingress     *ingressIndex
 }
 
 // A single-device rule must stay pinned to the IP and MAC that originally
@@ -185,6 +200,9 @@ func (t *Trial) Network(ctx context.Context, mode, scope string, clients []strin
 	if !one.validNetwork() {
 		return nil, ErrPeer
 	}
+	if scope == "selected" && len(p.sources) >= 4 {
+		p.ingress = newIngressIndex(one.source(), p.sources)
+	}
 	return &one, nil
 }
 func (t *Trial) validNetwork() bool {
@@ -212,10 +230,60 @@ func (t *Trial) validNetwork() bool {
 	return false
 }
 func (t *Trial) NetworkForward(ctx context.Context) (*Forward, error) {
-	if t == nil || !t.validNetwork() || t.Available() != nil || !t.bound() || t.isTUN() && !t.tunReady() {
+	return t.networkForward(ctx, (*Trial).Available)
+}
+
+// Keep the same admission guard when falling back without the optional set.
+func (t *Trial) NetworkForwardChecked(ctx context.Context, ready func() error) (*Forward, error) {
+	if ready == nil {
 		return nil, ErrConflict
 	}
-	return t.forward(ctx)
+	return t.captureNetwork(ctx, (*Trial).Available, ready)
+}
+
+func (t *Trial) networkForward(ctx context.Context, available func(*Trial) error) (*Forward, error) {
+	return t.captureNetwork(ctx, available, nil)
+}
+
+func (t *Trial) captureNetwork(ctx context.Context, available func(*Trial) error, ready func() error) (*Forward, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return nil, err
+		}
+	}
+	if t == nil || !t.validNetwork() {
+		return nil, ErrConflict
+	}
+	if err := available(t); err != nil {
+		return nil, err
+	}
+	// tunReady already checks the IP/MAC binding. Never cache it across
+	// renewals, but avoid walking the same ARP table twice at launch.
+	if t.isTUN() {
+		if !t.tunReady() {
+			return nil, ErrConflict
+		}
+	} else if !t.bound() {
+		return nil, ErrConflict
+	}
+	// Both cores already have the regional policy. Leave at least one
+	// second for the optional set in addition to the mandatory reserve.
+	if deadline, ok := ctx.Deadline(); ok && t.ruFile != "" && time.Until(deadline) < regionReserve+time.Second {
+		return t.withoutRegion().forwardChecked(ctx, ready)
+	}
+	f, err := t.forwardChecked(ctx, ready)
+	// A failed optional load happens before the first ingress rule. Only
+	// retry after verified cleanup, repeating all scope and conflict checks.
+	if err == errIPList && t.ruFile != "" && ctx.Err() == nil {
+		if t.conflicts() != nil {
+			return nil, ErrCleanup
+		}
+		return t.withoutRegion().captureNetwork(ctx, available, ready)
+	}
+	return f, err
 }
 func (t *Trial) isTUN() bool { return t.tunMAC != "" || t.policy != nil && t.policy.mode == "tun" }
 func (t *Trial) bound() bool {
@@ -231,21 +299,111 @@ func (t *Trial) sampleAddr() netip.Addr {
 	return t.client
 }
 func (t *Trial) addIngress(add func(string, string), tun bool) {
-	sources := []string{t.tunMAC}
-	if t.policy != nil && t.policy.scope != "home" {
-		sources = t.policy.sources
-	}
 	const m = "iptables -t mangle "
 	op := "-I PREROUTING 1"
 	if tun {
 		op = "-A PREROUTING"
 	}
-	for _, source := range sources {
-		mac := ""
-		if source != "" {
-			mac = " -m mac --mac-source " + source
-		}
-		jump := " -i br0 -s " + t.source() + mac + " -m set --match-set " + gate + " src -j " + chain
+	for jump := range t.ingressRules("") {
 		add(m+op+jump, m+"-D PREROUTING"+jump)
+	}
+}
+
+// TODO(verify-on-router): confirm the scoped -S output on older Entware.
+const ingressList = "iptables -t mangle -S PREROUTING"
+const ingressMAC = " -m mac --mac-source "
+const ingressTarget = " -m set --match-set " + gate + " src -j " + chain
+
+// Only the expected selectors are fixed. Every pass needs fresh evidence
+// for every address. A failed listing cannot disable future scope checks.
+type ingressIndex struct {
+	prefix string
+	bits   map[[17]byte]uint32
+}
+
+func newIngressIndex(src string, macs []string) *ingressIndex {
+	idx := &ingressIndex{
+		prefix: "-A PREROUTING -s " + src + " -i br0" + ingressMAC,
+		bits:   make(map[[17]byte]uint32, len(macs)),
+	}
+	for i, mac := range macs {
+		// Network already validated the canonical lowercase addresses.
+		if len(mac) != 17 {
+			return nil
+		}
+		idx.bits[[17]byte([]byte(mac))] = uint32(1) << i
+	}
+	return idx
+}
+
+// A successful -C for each expected MAC cannot disprove a broader jump,
+// a duplicate or a missing row in a readable PREROUTING snapshot. Return
+// (false, false) for an unknown format that still needs individual checks.
+func (idx *ingressIndex) inspect(raw string, count int) (valid, conflict bool) {
+	policy, rules, _ := strings.Cut(raw, "\n")
+	if count < 4 || count > 32 || count != len(idx.bits) {
+		return false, true
+	}
+	if policy != "-P PREROUTING ACCEPT" && policy != "-P PREROUTING DROP" {
+		return false, false
+	}
+	var seen uint32
+	found, canonical := 0, true
+	for line := range strings.SplitSeq(rules, "\n") {
+		if !strings.HasPrefix(line, "-A PREROUTING ") {
+			canonical = false
+			continue
+		}
+		if !strings.Contains(line, chain) && !strings.Contains(line, gate) {
+			continue
+		}
+		mac, ok := strings.CutPrefix(line, idx.prefix)
+		if !ok || len(mac) != 17+len(ingressTarget) || mac[17:] != ingressTarget {
+			// Count alternate flag orders, ignoring similar chain names.
+			fields := strings.Fields(line)
+			for i := 1; i < len(fields); i++ {
+				if fields[i] == chain && (fields[i-1] == "-j" || fields[i-1] == "-g") ||
+					fields[i] == gate && fields[i-1] == "--match-set" {
+					found++
+					canonical = false
+					break
+				}
+			}
+			continue
+		}
+		found++
+		key := [17]byte([]byte(mac[:17]))
+		for i, c := range key {
+			if c >= 'A' && c <= 'F' {
+				key[i] = c + ('a' - 'A')
+			}
+		}
+		bit := idx.bits[key]
+		if bit == 0 || seen&bit != 0 {
+			return false, true
+		}
+		seen |= bit
+	}
+	return canonical && seen == (uint32(1)<<count)-1, found != count
+}
+
+// Use the same selectors for installation, removal and verification.
+// A check only needs its own command, never the whole add/undo plan.
+func (t *Trial) ingressRules(prefix string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		sources := []string{t.tunMAC}
+		if t.policy != nil && t.policy.scope != "home" {
+			sources = t.policy.sources
+		}
+		src := t.source()
+		for _, mac := range sources {
+			match := ""
+			if mac != "" {
+				match = ingressMAC
+			}
+			if !yield(prefix + " -i br0 -s " + src + match + mac + ingressTarget) {
+				return
+			}
+		}
 	}
 }

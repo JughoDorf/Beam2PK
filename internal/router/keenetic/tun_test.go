@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClientTUNBoundaries(t *testing.T) {
@@ -116,7 +117,7 @@ func TestHookVerificationRetriesReadOnly(t *testing.T) {
 			}
 			return "", nil
 		}
-		if tr.verifyHooks() != transient || reads < 2 {
+		if err := tr.verifyHooks(); (err == nil) != transient || !transient && err != errFilter || reads < 2 {
 			t.Fatal("unexpected retry", transient, reads)
 		}
 	}
@@ -128,7 +129,77 @@ func TestTUNMissingCounters(t *testing.T) {
 		reads++
 		return "1 5 MARK tcp", nil // UDP rule disappeared
 	}}
-	if err := tr.healthyTUN(&tunTraffic{}); err != ErrHooks || reads != 1 {
+	if err := tr.healthyTUN(&tunTraffic{}); err != errCounters || reads != 1 {
 		t.Fatal("missing rule", err, reads)
+	}
+}
+
+func TestFirewallTransientReadIsRetried(t *testing.T) {
+	n := 0
+	tr := &Trial{scope: "192.168.9.0/24", policy: &networkPolicy{mode: "tun", scope: "home"}}
+	tr.run = func(cmd string) (string, error) {
+		if strings.Contains(cmd, " -C ") {
+			return "", nil
+		}
+		if cmd != "iptables -t mangle -nvx -L B2PK_TRIAL" {
+			t.Fatal("unexpected write", cmd)
+		}
+		n++
+		if n == 1 {
+			return "", ErrConflict
+		}
+		return "1 5 MARK tcp\n1 5 MARK udp", nil
+	}
+	f := Forward{t: tr, until: time.Now().Add(LeaseTime)}
+	until := f.until
+	if err := f.CheckFirewall(); err != nil || n != 2 || f.until != until {
+		t.Fatal(err, n)
+	}
+}
+
+func TestFirewallEventReadsOnly(t *testing.T) {
+	for _, ok := range []bool{false, true} {
+		read := 0
+		tr := &Trial{scope: "192.168.9.0/24", policy: &networkPolicy{mode: "tun", scope: "home"}}
+		tr.run = func(cmd string) (string, error) {
+			read++
+			if strings.Contains(cmd, " -C ") {
+				return "", nil
+			}
+			if cmd != "iptables -t mangle -nvx -L B2PK_TRIAL" {
+				t.Fatal("unexpected write", cmd)
+			}
+			if ok {
+				return "1 5 MARK tcp\n1 5 MARK udp", nil
+			}
+			return "", ErrConflict
+		}
+		f := Forward{t: tr}
+		if f.CheckFirewall() != ErrExpired || read != 0 {
+			t.Fatal("expired gate checked")
+		}
+		f.until = time.Now().Add(LeaseTime)
+		until := f.until
+		if err := f.CheckFirewall(); (err == nil) != ok || until != f.until || read == 0 {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHookFailureLocation(t *testing.T) {
+	for pattern, want := range map[string]error{" -C PREROUTING ": errIngress, " -C POSTROUTING ": errNAT, " -C FORWARD ": errFilter, "ip -4 route get ": errWGPath} {
+		tr := Trial{scope: "192.168.9.0/24", policy: &networkPolicy{mode: "tun", scope: "home"}, sharing: true}
+		tr.run = func(cmd string) (string, error) {
+			if !strings.Contains(cmd, " -C ") && !strings.HasPrefix(cmd, "ip -4 route get ") {
+				t.Fatal("mutation", cmd)
+			}
+			if strings.Contains(cmd, pattern) {
+				return "", ErrConflict
+			}
+			return "", nil
+		}
+		if got := tr.checkHooks(); got != want {
+			t.Fatal(pattern, got)
+		}
 	}
 }

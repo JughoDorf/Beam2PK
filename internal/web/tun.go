@@ -17,7 +17,7 @@ import (
 const tunConsent = "client-tun-35s"
 
 func (a *app) canTestTUN(s *subs.Subscription, id string) bool {
-	return a.vpn == nil && a.conn.core == nil && a.eligibleHome(s) && s.NativeXray && canProbe(s) && id != "" && s.Selected == id
+	return a.vpn == nil && a.conn.core == nil && a.eligibleHome(s) && a.trial.Profiles() && canProbe(s) && id != "" && s.Selected == id
 }
 
 type tunReport struct {
@@ -79,7 +79,11 @@ func (a *app) tunTrial(w http.ResponseWriter, r *http.Request, trial *keenetic.T
 		if ctx.Err() != nil && !errors.Is(err, keenetic.ErrCleanup) {
 			msg = "Тест TUN прерван. Перехват отключён."
 		}
-		a.conn = connection{message: msg}
+		if errors.Is(err, keenetic.ErrCleanup) {
+			a.stop(keenetic.ErrCleanup.Error())
+		} else {
+			a.conn = connection{message: msg}
+		}
 		reply.finish(400, obj{"error": msg, "state": a.state()})
 		return
 	}
@@ -97,16 +101,24 @@ func (a *app) runTUN(ctx context.Context, peer *keenetic.Trial, s *subs.Subscrip
 	if err != nil {
 		return v, err
 	}
+	if opt := a.networkSettings(); opt.Overlay != nil {
+		trial, err = trial.ForOverlayTest(opt.Overlay, opt.Scope, opt.Clients)
+		if err != nil {
+			return v, err
+		}
+	}
 	core, _, _, e := a.prepareTUN(ctx, s, true)
 	if e != nil {
 		return v, e
 	}
 	defer core.Stop()
 	check := func(child context.Context) bool {
-		if !core.Alive() || !probe.TUNUp() {
+		gateway, ok := core.(probe.GatewaySession)
+		if !ok || !core.Alive() {
 			return false
 		}
-		res, ok := healthyPaths(child, core, trialDirectOK)
+		res, ok := healthyPaths(child, gateway, trialDirectOK)
+		ok = ok && verifyGatewayPath(child, gateway) == nil && child.Err() == nil
 		if ok {
 			v.checks++
 			v.worst = max(v.worst, res.MS)
@@ -129,12 +141,17 @@ func (a *app) runTUN(ctx context.Context, peer *keenetic.Trial, s *subs.Subscrip
 }
 
 func (a *app) prepareTUN(ctx context.Context, s *subs.Subscription, short bool) (probe.Session, probe.Result, string, error) {
-	return a.prepareNetwork(ctx, s, networkOptions{Mode: "tun"}, "", short)
+	// A client trial inherits routing only, never household scope or retries.
+	return a.prepareNetwork(ctx, s, networkOptions{Mode: "tun", Scope: "client", Routing: a.networkSettings().effective()}, "", short)
 }
 
 type networkLauncher func(context.Context, *subs.Subscription, networkOptions, string, bool, subs.Profile, []subs.Node) (probe.Session, probe.Result, string, error)
 
 func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networkOptions, exclude string, short bool) (probe.Session, probe.Result, string, error) {
+	return a.prepareNetworkRetry(ctx, s, o, exclude, short, nil)
+}
+
+func (a *app) prepareNetworkRetry(ctx context.Context, s *subs.Subscription, o networkOptions, exclude string, short bool, retry *homeVPN) (probe.Session, probe.Result, string, error) {
 	var targets []subs.Profile
 	for _, p := range s.Profiles {
 		if p.ID == s.Selected {
@@ -145,36 +162,91 @@ func (a *app) prepareNetwork(ctx context.Context, s *subs.Subscription, o networ
 	if len(targets) != 1 {
 		return nil, probe.Result{}, "", probe.ErrProfile
 	}
-	nodes, e := a.verifiedNodes(ctx, s, targets...)
-	if ctx.Err() == nil && (e != nil || nodes == nil && s.Notice == profilesChanged) {
-		return nil, probe.Result{}, "", probe.ErrProfile
+	nodes, e := a.verifyProvider(ctx, s, true, targets...)
+	if e != nil {
+		if retry != nil && s.Kind == "url" && temporaryCatalog(e) {
+			e = &catalogUnavailable{e}
+		}
+		return nil, probe.Result{}, "", e
 	}
-	if e != nil || nodes == nil || !canProbe(s) {
+	if nodes == nil || !canProbe(s) {
 		return nil, probe.Result{}, "", errors.New("Не удалось подтвердить подписку. Проверьте доступ и обновите список профилей.")
 	}
 	if s.Expires > 0 && s.Expires <= time.Now().Unix()+95 {
 		return nil, probe.Result{}, "", subs.ErrExpired
 	}
+	if retry != nil {
+		if e := a.consumeWait(retry); e != nil {
+			return nil, probe.Result{}, "", e
+		}
+		retry.catalogFailures = 0
+		if ctx.Err() != nil {
+			return nil, probe.Result{}, "", ctx.Err()
+		}
+	}
 	if a.openNetwork == nil {
 		return nil, probe.Result{}, "", probe.ErrCore
 	}
-	return a.openNetwork(ctx, s, o, exclude, short, targets[0], nodes)
+	session, result, name, err := a.openNetwork(ctx, s, o, exclude, short, targets[0], nodes)
+	if err == nil {
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case session == nil || !session.Alive():
+			err = errGatewayUnavailable
+		case name == "" || name != targets[0].Pinned:
+			err = errMember
+		case !result.Accessible() || result.ViaRelay:
+			err = probe.ErrAccess
+		}
+	}
+	if err != nil {
+		if session != nil {
+			session.Stop()
+		}
+		if errors.Is(err, probe.ErrAccess) {
+			if dns, _ := ctx.Value(endpointKey{}).(*subs.EndpointDNS); dns != nil && ctx.Err() == nil {
+				dns.Failed()
+			}
+			err = accessProblem(result)
+		}
+		return nil, probe.Result{}, "", err
+	}
+	return session, result, name, nil
 }
 
 func (a *app) launchNetwork(ctx context.Context, s *subs.Subscription, o networkOptions, exclude string, short bool, target subs.Profile, nodes []subs.Node) (probe.Session, probe.Result, string, error) {
-	runner, e := a.nativeRunner(s)
-	if e != nil {
-		return nil, probe.Result{}, "", e
-	}
+	dns, _ := ctx.Value(endpointKey{}).(*subs.EndpointDNS)
 	// A hard process deadline applies only to explicit short trials.
 	expires := s.Expires
 	if short {
 		expires = time.Now().Unix() + 95
 	}
+	if !s.NativeXray {
+		if !a.eligibleHome(s) || !a.trial.Profiles() || !o.compatible(s) {
+			return nil, probe.Result{}, "", errAction
+		}
+		runner := probe.GatewayRunner().WithEndpointDNS(dns)
+		runner.Routing = o.Routing
+		// Recovery uses the same pinned exit and the same startup budget.
+		return a.mihomoExit(ctx, s, target, nodes, exclude, func(ctx context.Context, n subs.Node) (probe.Session, probe.Result, error) {
+			if err := a.trial.BeforeStart(); err != nil {
+				return nil, probe.Result{}, err
+			}
+			return runner.StartMihomoNetwork(ctx, o.Mode, n, a.port, expires)
+		})
+	}
+	runner, e := a.nativeRunnerFor(s, o.Routing)
+	if e != nil {
+		return nil, probe.Result{}, "", e
+	}
+	runner = runner.WithEndpointDNS(dns)
 	runner.Routing = o.Routing
-	runner.ExcludeExit = exclude
+	if exclude != "" {
+		return nil, probe.Result{}, "", errMember
+	}
 	if o.Mode == "tproxy" {
-		return runner.StartXray(ctx, target, nodes, true, a.port, expires)
+		return runner.StartTProxy(ctx, target, nodes, a.port, expires)
 	}
 	if o.Mode != "tun" {
 		return nil, probe.Result{}, "", errAction
@@ -215,7 +287,10 @@ func (a *app) startClientTUN(r *http.Request, s *subs.Subscription, c command) (
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	a.live = nil
-	session, _, name, e := a.prepareTUN(ctx, s, false)
+	if probe.LaunchLimits().Low {
+		return false, "", probe.ErrMemory
+	}
+	session, check, name, e := a.prepareTUN(ctx, s, false)
 	if e != nil {
 		return false, "", e
 	}
@@ -224,20 +299,15 @@ func (a *app) startClientTUN(r *http.Request, s *subs.Subscription, c command) (
 		session.Stop()
 		return false, "", probe.ErrTUN
 	}
-	path, e := core.Path(ctx)
-	if e != nil || path != "PROXY" {
+	v := &homeVPN{tunClient: ip, capture: func(ctx context.Context) (forwarding, error) {
+		return one.ForwardTUN(ctx)
+	}}
+	v.initWAN()
+	if err := verifyLaunch(ctx, s, v, core, check); err != nil {
 		core.Stop()
-		return false, "", probe.ErrTUN
-	}
-	check, ok := healthyPaths(ctx, core, trialDirectOK)
-	if !ok || !canProbe(s) || ctx.Err() != nil {
-		core.Stop()
-		return false, "", errors.New("Не подтверждён прямой выход или VPN. Устройство не переключалось.")
+		return false, "", err
 	}
 	a.conn = connection{core: core, best: name, since: time.Now().Unix(), expires: s.Expires}
 	a.confirm(s.Selected, check)
-	v := &homeVPN{tunClient: ip, direct: trialDirectOK, capture: func(ctx context.Context) (forwarding, error) {
-		return one.ForwardTUN(ctx)
-	}}
 	return a.activateGateway(ctx, s, core, v, true, true)
 }

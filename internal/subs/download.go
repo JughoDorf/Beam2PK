@@ -12,12 +12,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var ErrNetwork = errors.New("Не удалось получить подписку. Проверьте адрес и доступность провайдера.")
 var ErrDNS = errors.New("Не удалось определить IP сервера подписки. Проверьте адрес и DNS.")
 var ErrTLS = errors.New("Сертификат HTTPS не прошёл проверку. Проверьте адрес и системную дату.")
 var ErrTimeout = errors.New("Сервер подписки не ответил вовремя. Повторите попытку позже.")
+var ErrNotFound = errors.New("Провайдер не нашёл подписку. Проверьте, действует ли ссылка.")
+var ErrRateLimit = errors.New("Провайдер ограничил частоту запросов. Попробуйте позже.")
+var ErrXrayFormat = errors.New("Провайдер не вернул Xray JSON. Проверьте поддержку формата /json.")
 var ErrHTML = errors.New("Получена веб-страница. Используйте прямую ссылку на подписку из кабинета провайдера.")
 var ErrRedirect = errors.New("Подписка перенаправляет на другой адрес. Используйте прямую HTTPS-ссылку провайдера.")
 var ErrAddress = errors.New("Нужна публичная HTTPS-ссылка без логина и пароля в адресе.")
@@ -46,7 +50,7 @@ func dial(ctx context.Context, network, address string) (net.Conn, error) {
 		return nil, ErrAddress
 	}
 	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if e != nil {
+	if e != nil || len(ips) == 0 {
 		return nil, ErrDNS
 	}
 	for _, ip := range ips {
@@ -54,11 +58,23 @@ func dial(ctx context.Context, network, address string) (net.Conn, error) {
 			return nil, ErrAddress
 		}
 	}
+	// All answers were validated above. Use the router's IPv4 path first
+	// so unreachable AAAA records cannot spend the entire HTTP deadline.
+	// Keep the original HTTPS name and never race two subscription requests.
 	d := net.Dialer{Timeout: 4 * time.Second}
-	for _, ip := range ips {
-		conn, e := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if e == nil {
-			return conn, nil
+	for _, v4 := range []bool{true, false} {
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if ip.Is4() != v4 {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, e := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if e == nil {
+				return conn, nil
+			}
 		}
 	}
 	return nil, ErrNetwork
@@ -141,9 +157,9 @@ func readResponse(resp *http.Response, src Source, host string) (Subscription, e
 	}
 	switch resp.StatusCode {
 	case 404, 410:
-		return zero, errors.New("Провайдер не нашёл подписку. Проверьте, действует ли ссылка.")
-	case 429:
-		return zero, errors.New("Провайдер ограничил частоту запросов. Попробуйте позже.")
+		return zero, ErrNotFound
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return zero, retryResponse(resp, time.Now())
 	}
 	if resp.StatusCode != 200 {
 		return zero, ErrNetwork
@@ -155,17 +171,41 @@ func readResponse(resp *http.Response, src Source, host string) (Subscription, e
 		return zero, ErrHTML
 	}
 	meta := map[string]int64{}
-	for _, item := range strings.Split(resp.Header.Get("Subscription-Userinfo"), ";") {
+	for _, item := range strings.Split(strings.Join(resp.Header.Values("Subscription-Userinfo"), ";"), ";") {
 		k, v, _ := strings.Cut(strings.TrimSpace(item), "=")
 		n, e := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if e == nil && n > 0 && n < 1<<62 {
+		if e == nil && n >= 0 && n < 1<<62 {
 			meta[strings.ToLower(strings.TrimSpace(k))] = n
 		}
 	}
 	if exp := meta["expire"]; exp > 0 && exp <= time.Now().Unix() {
 		return zero, ErrExpired
 	}
-	data, e := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	// Most subscription responses have a known size. Avoid repeated growth
+	// and copies of the body before parsing on low-memory routers.
+	var data []byte
+	var e error
+	if resp.ContentLength > 0 {
+		data = make([]byte, int(resp.ContentLength))
+		if _, e = io.ReadFull(resp.Body, data); e == nil {
+			var extra [1]byte
+			_, e = io.ReadFull(resp.Body, extra[:])
+			if e == nil {
+				if len(data) == MaxBody {
+					return zero, ErrLimit
+				}
+				return zero, ErrNetwork
+			}
+			if e == io.EOF {
+				e = nil
+			}
+		}
+	} else {
+		data, e = io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	}
+	if errors.Is(e, context.DeadlineExceeded) {
+		return zero, ErrTimeout
+	}
 	if e != nil {
 		return zero, ErrNetwork
 	}
@@ -174,14 +214,17 @@ func readResponse(resp *http.Response, src Source, host string) (Subscription, e
 		return zero, e
 	}
 	if src.XrayJSON && s.Format != "Xray JSON" {
-		return zero, errors.New("Провайдер не вернул Xray JSON. Проверьте поддержку формата /json.")
+		return zero, ErrXrayFormat
 	}
 	s.Kind = "url"
 	s.Source = src
-	s.Title = resp.Header.Get("Profile-Title")
+	s.Title = strings.TrimSpace(resp.Header.Get("Profile-Title"))
 	if strings.HasPrefix(strings.ToLower(s.Title), "base64:") {
-		decoded, _ := decode(s.Title[7:])
-		s.Title = string(decoded)
+		decoded, err := decode(s.Title[7:])
+		s.Title = ""
+		if err == nil && utf8.Valid(decoded) {
+			s.Title = string(decoded)
+		}
 	}
 	s.Title = Label(s.Title)
 	if s.Title == "" {
@@ -190,10 +233,13 @@ func readResponse(resp *http.Response, src Source, host string) (Subscription, e
 	if err := refusalText(s.Title); err != nil {
 		return zero, err
 	}
+	_, upload := meta["upload"]
+	_, download := meta["download"]
+	s.UsageKnown = upload && download
 	s.Used = meta["upload"] + meta["download"]
 	s.Total = meta["total"]
 	s.Expires = meta["expire"]
-	if v, e := strconv.Atoi(resp.Header.Get("Profile-Update-Interval")); e == nil && v > 0 && v <= 8760 {
+	if v, e := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Profile-Update-Interval"))); e == nil && v > 0 && v <= 8760 {
 		s.Interval = int64(v)
 	}
 	return s, nil

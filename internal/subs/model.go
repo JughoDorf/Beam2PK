@@ -23,6 +23,8 @@ type Source struct {
 }
 
 type Profile struct {
+	// Set only on a request-local copy after validating the saved catalog.
+	Pinned string `json:"-" yaml:"-"`
 	// Freshly fetched Xray document for this profile, never serialized or exposed.
 	XrayJSON          []byte `json:"-" yaml:"-"`
 	Network, Security string
@@ -63,6 +65,8 @@ type WS struct {
 }
 type GRPC struct {
 	Service string `yaml:"grpc-service-name,omitempty"`
+	// Native Xray routing identity only. Never pass it to Mihomo.
+	Binding string `yaml:"-" json:",omitempty"`
 }
 
 func (n Node) Security() string {
@@ -76,6 +80,12 @@ func (n Node) Security() string {
 }
 
 type Subscription struct {
+	UsageKnown bool `json:",omitempty"`
+	// One-based position in the selected profile of this exact generation.
+	Member int `json:",omitempty"`
+	// Keyed by stable node name so provider reuse and reordering are safe.
+	// Legacy catalogs omit this map and cannot prove an Xray gRPC binding.
+	GRPCBindings                                     map[string]string `json:",omitempty"`
 	NativeXray, ProviderRules                        bool
 	SplitRU                                          bool
 	RelayID                                          string

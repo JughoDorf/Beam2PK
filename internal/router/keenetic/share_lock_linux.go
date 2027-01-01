@@ -17,3 +17,16 @@ func shareLock(dir string) (func(), error) {
 	}
 	return func() { f.Close() }, nil
 }
+
+// One kernel b2wg0 per router. No runtime state on the Entware flash.
+func shareRuntimeFile() (string, error) {
+	const dir = "/tmp/.beam2pk-wireguard"
+	if e := os.Mkdir(dir, 0700); e != nil && !os.IsExist(e) {
+		return "", ErrShare
+	}
+	var st unix.Stat_t
+	if unix.Lstat(dir, &st) != nil || st.Uid != 0 || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0077 != 0 {
+		return "", ErrShare
+	}
+	return filepath.Join(dir, "wan"), nil
+}

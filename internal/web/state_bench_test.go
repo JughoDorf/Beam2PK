@@ -1,11 +1,45 @@
 package web
 
 import (
-	"beam2pk/internal/subs"
+	"context"
 	"encoding/json"
 	"strconv"
 	"testing"
+
+	"beam2pk/internal/probe"
+	"beam2pk/internal/subs"
 )
+
+// Measure only the Go control path of a healthy watchdog callback. No
+// transport, firewall or external process is part of this benchmark.
+func BenchmarkWatchdogRenewal(b *testing.B) {
+	dir := b.TempDir()
+	s := subs.Subscription{ID: "unit", Kind: "local", Selected: "profile"}
+	a := &app{dir: dir, lib: subs.Library{Active: s.ID, Items: []subs.Subscription{s}}}
+	core := &fakeGateway{make(chan struct{}), true, "PROXY"}
+	link, jobs := &fakeForward{}, &fakeJobs{}
+	v := &homeVPN{
+		jobs: jobs, link: link, subscription: s.ID, profile: s.Selected,
+		network: &networkOptions{Mode: "tun", Scope: "home", Routing: probe.RouteOptions{Mode: "ru"}},
+		direct: func(context.Context) bool { return true },
+	}
+	a.vpn, a.conn = v, connection{core: core, best: "selected"}
+	defer a.Shutdown()
+	ctx := b.Context()
+	a.checkHome(ctx, v, false)
+	if !a.active() || link.count != 1 {
+		b.Fatal("watchdog fixture")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.checkHome(ctx, v, false)
+	}
+	b.StopTimer()
+	if link.count != b.N+1 || v.recoveries != 0 || !a.active() || !jobs.Alive() || a.conn.core != core {
+		b.Fatal("measured an inactive or replaced session")
+	}
+}
 
 func BenchmarkPanelState(b *testing.B) {
 	for _, n := range []int{16, 128} {

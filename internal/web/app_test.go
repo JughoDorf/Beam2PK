@@ -1,6 +1,7 @@
 package web
 
 import (
+	"beam2pk/internal/router/keenetic"
 	"beam2pk/internal/subs"
 	"context"
 	"encoding/json"
@@ -93,8 +94,13 @@ func TestLocalAPI(t *testing.T) {
 	if a.lib.Active != realID || len(a.lib.Items) != 1 {
 		t.Fatal("removed wrong item")
 	}
-	call(command{Action: "delete", ID: realID}, 200)
 	call(command{Action: "import", Text: text}, 200)
+	call(command{Action: "delete", ID: a.lib.Active}, 200)
+	reloaded, err := subs.Open(dir)
+	if err != nil || reloaded.Current() != nil || reloaded.Active != "" || len(reloaded.Items) != 1 || reloaded.Items[0].ID != realID {
+		t.Fatal("removing active subscription selected another one", err)
+	}
+	call(command{Action: "activate", ID: realID}, 200)
 	if len(a.lib.Items) != 1 || a.lib.Current() == nil {
 		t.Fatal("import into empty library")
 	}
@@ -125,9 +131,50 @@ func TestLegacyMigration(t *testing.T) {
 	}
 	for range 2 {
 		next, err := subs.Open(dir)
-		if err != nil || next.Revision == "old" || len(next.Items) != 1 || next.Active != "mine" || next.Current().Selected != "choice" || next.Current().Source.HWID != "same" {
+		if err != nil || next.Revision == "old" || len(next.Items) != 1 || next.Active != "" || next.Current() != nil ||
+			next.Items[0].ID != "mine" || next.Items[0].Selected != "choice" || next.Items[0].Source.HWID != "same" {
 			t.Fatal("migration failed")
 		}
+	}
+}
+
+func TestNativeFormatReturnMustBeExplicit(t *testing.T) {
+	a, err := NewWithPort(t.TempDir(), DefaultProxyPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.trial = &keenetic.Trial{}
+	a.trial.UseProfiles()
+	v, err := subs.Parse([]byte(exampleData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ID, v.Kind = "item", "url"
+	v.Source = subs.Source{URL: "https://provider.invalid/feed", XrayJSON: true, HWID: "device"}
+	v.Selected = v.Profiles[1].ID
+	a.policy(&v)
+	if err := v.Stage(a.dir); err != nil {
+		t.Fatal(err)
+	}
+	a.lib.Items, a.lib.Active = []subs.Subscription{v}, v.ID
+	a.fetch = func(_ context.Context, src subs.Source) (subs.Subscription, error) {
+		if src.URL != v.Source.URL || src.HWID != v.Source.HWID {
+			t.Fatal("source changed")
+		}
+		next, err := subs.Parse([]byte("vless://11111111-2222-4333-8444-555555555555@west.invalid:443?security=tls&type=tcp#West"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Kind, next.Source = "url", src
+		return next, nil
+	}
+	if ok, _, e := a.apply(t.Context(), &a.lib, command{Action: "check"}); e == nil || ok || !a.lib.Current().NativeXray || a.lib.Current().Selected != v.Selected {
+		t.Fatal("implicit downgrade accepted")
+	}
+	ok, _, err := a.apply(t.Context(), &a.lib, command{Action: "check", ID: "original"})
+	next := a.lib.Current()
+	if err != nil || !ok || next.NativeXray || !next.SplitRU || next.Source.XrayJSON || next.Selected != "" || next.Member != 0 || next.Notice != formatChanged {
+		t.Fatal("explicit return must require a deliberate selection", err)
 	}
 }
 

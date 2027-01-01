@@ -152,6 +152,11 @@ func (g *homeGate) password(w http.ResponseWriter, r *http.Request, peer netip.A
 			send(w, 400, obj{"error": e.Error()})
 			return
 		}
+		if !g.app.beginSettingsWrite() {
+			send(w, 409, obj{"error": "Панель занята. Повторите смену пароля после завершения операции."})
+			return
+		}
+		defer g.app.settingsMu.Unlock()
 		if next.save(g.app.dir, false) != nil {
 			send(w, 500, obj{"error": "Не удалось записать новый пароль. Старый пароль сохранён."})
 			return
@@ -204,6 +209,12 @@ func (g *homeGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		switch path {
+		case "/api/route-check":
+			g.app.serveRouteCheck(w, r)
+			return
+		case "/api/diagnostics/udp":
+			g.app.serveUDP(w, r)
+			return
 		case "/api/logout":
 			g.mu.Lock()
 			delete(g.sessions, token)

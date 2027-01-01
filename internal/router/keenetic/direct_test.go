@@ -10,11 +10,11 @@ import (
 
 func TestDirect(t *testing.T) {
 	var buf strings.Builder
-	if directEntries([]byte("192.0.2.0/24\n2001:db8::/32\n"), &buf) != nil || buf.String() != "add "+ruSet+" 192.0.2.0/24\n" {
+	if directEntries("192.0.2.0/24\n2001:db8::/32\n", &buf) != nil || buf.String() != "add "+ruSet+" 192.0.2.0/24\n" {
 		t.Fatal("IPv4 filter")
 	}
 	for _, bad := range []string{"0.0.0.0/0", "10.0.0.0/8", "192.0.2.1/24", "flush", "192.0.2.0/24\ndestroy all"} {
-		if directEntries([]byte(bad), &buf) == nil {
+		if directEntries(bad, &buf) == nil {
 			t.Fatal("invalid address")
 		}
 	}
